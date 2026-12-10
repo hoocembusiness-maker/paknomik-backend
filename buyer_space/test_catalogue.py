@@ -292,6 +292,16 @@ class QuickQuoteTests(TestCase):
             email="quickbuyer@example.com",
             password="Testpass!2345",
         )
+        from unittest.mock import patch
+
+        from user.models import Supplier
+
+        supplier = Supplier.objects.create(company_name="Quick", email="quick@sup.test")
+        patcher = patch(
+            "buyer_space.catalogue_quotes._suppliers_for_line", return_value=[supplier]
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
         client = APIClient()
         client.force_authenticate(buyer)
         url = reverse("api_paksuites_ensemble_quote", args=[ensemble.slug])

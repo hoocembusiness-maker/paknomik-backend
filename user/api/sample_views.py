@@ -7,7 +7,7 @@ import logging
 
 from django.utils import timezone
 from rest_framework import status
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -47,6 +47,8 @@ def _notify_supplier(sample):
 
 class SampleRequestCreateView(APIView):
     """Public: anonymous buyers give a phone number, signed-in buyers their e-mail."""
+
+    permission_classes = [AllowAny]
 
     def post(self, request):
         data = request.data

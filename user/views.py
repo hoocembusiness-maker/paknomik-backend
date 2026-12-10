@@ -142,6 +142,9 @@ def become_supplier(request):
 def supplier_dashboard(request):
     supplier = request.user.supplier
     products = supplier.products.all()
+    from user.scoring import ensure_supplier_score
+
+    paknomik_score = ensure_supplier_score(supplier.id)
     log_seller_event(
         request.user,
         Event.EventType.SELLER_DASHBOARD_VIEW,
@@ -149,6 +152,7 @@ def supplier_dashboard(request):
     )
     context = {
         'supplier': supplier,
+        'paknomik_score': paknomik_score,
         'total_products': products.count(),
         'active_products': products.filter(is_active=True).count(),
         'recent_products': products.order_by('-created_at')[:10],

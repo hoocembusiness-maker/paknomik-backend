@@ -49,6 +49,30 @@
       <div class="stat-label">Inquiries</div>
     </div>
   </div>
+
+  <!-- Paknomik Score details -->
+  <div class="dashboard-card" style="margin-bottom: 30px;">
+    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;">
+      <div>
+        <h2 style="margin: 0; color: #2a2142;"><i class="fas fa-star" style="color: #6c3b9e;"></i> Paknomik Score</h2>
+        <p style="margin: 6px 0 0; color: #666;">Score de départ : 50 points. Le total évolue selon l’activité du fournisseur.</p>
+      </div>
+      <div style="font-size: 2rem; font-weight: 800; color: #6c3b9e;">{{ paknomik_score.score_total }}</div>
+    </div>
+
+    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-top: 20px;">
+      <div><strong>Présence</strong><div>{{ paknomik_score.score_presence }} pts</div><small>+10 pour chaque jour consécutif à partir du 2e ; −5 par jour manqué.</small></div>
+      <div><strong>Réactivité</strong><div>{{ paknomik_score.score_responsivity }} pts</div><small>+20 pour une réponse le même jour au dernier message du client.</small></div>
+      <div><strong>Catalogue</strong><div>{{ paknomik_score.score_catalog }} pts</div><small>Jusqu’à +25 par produit selon sa complétude ; +5 à la modification, −5 à la suppression.</small></div>
+      <div><strong>Profil</strong><div>{{ paknomik_score.score_profile }} pts</div><small>Email +10, site +10, WhatsApp +15, localisation +15 ; utilisateur associé +25.</small></div>
+      <div><strong>Commercial</strong><div>{{ paknomik_score.score_commercial }} pts</div><small>Commande +100, demande de devis +60, favori +50.</small></div>
+    </div>
+
+    <details style="margin-top: 18px;">
+      <summary style="cursor: pointer; color: #6c3b9e; font-weight: 600;">Comment la complétude d’un produit est-elle calculée ?</summary>
+      <p style="margin-bottom: 0; color: #555;">Nom 10 %, description 15 %, sous-catégorie 10 %, prix 10 %, images 20 %, mots-clés ou marchés ciblés 10 %, attributs techniques 25 %. Les points d’ajout sont calculés au prorata de ce pourcentage.</p>
+    </details>
+  </div>
   
   <!-- Performance Metrics -->
   <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 20px; margin-bottom: 30px;">

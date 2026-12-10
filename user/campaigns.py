@@ -7,10 +7,12 @@ impressions, and when to stop showing a campaign.
 
 from __future__ import annotations
 
+import logging
 from datetime import timedelta
 from decimal import Decimal
 
-from django.db import transaction
+from django.core.exceptions import ObjectDoesNotExist
+from django.db import DatabaseError, transaction
 from django.db.models import F
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
@@ -25,6 +27,8 @@ from user.pragmadinar import (
     wallet_payload,
 )
 from user.platform_config import pragmadinar_to_dzd
+
+logger = logging.getLogger(__name__)
 
 FORMAT_SERVICE = {
     "vitrine_extra_search": "visibility.vitrine_extra_search",
@@ -496,7 +500,8 @@ def store_header_tier(supplier) -> str | None:
     if settings_obj is None:
         try:
             settings_obj = supplier.settings
-        except Exception:
+        except ObjectDoesNotExist:
+            logger.exception("Supplier %s has no settings", supplier.pk)
             return None
     raw = settings_obj.page_design or {}
     flag = raw.get("useStoreHeaderInSearch", False)
@@ -906,7 +911,8 @@ def record_sponsored_hit(campaign, *, kind="view", request=None, actor=None):
                 actor=actor,
                 idempotency_key=unit_key,
             )
-        except Exception:
+        except (ValidationError, DatabaseError, ObjectDoesNotExist, ValueError):
+            logger.exception("Debit failed for campaign %s", campaign.pk)
             # Roll the view back if we cannot charge: never go negative.
             Campaign.objects.filter(pk=campaign.pk).update(**{counter: F(counter) - 1})
             campaign.refresh_from_db()

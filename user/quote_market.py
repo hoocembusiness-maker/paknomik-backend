@@ -76,11 +76,3 @@ def expire_stale_public_market_listings() -> int:
         market_removed_reason=QuoteDemand.MarketRemovedReason.AGE_LIMIT,
         updated_at=timezone.now(),
     )
-
-
-def buyer_can_relaunch(demand: QuoteDemand) -> bool:
-    if demand.kind != QuoteDemand.Kind.PUBLIC:
-        return False
-    if demand.status == QuoteDemand.Status.RESOLVED:
-        return False
-    return not demand.visible_on_market

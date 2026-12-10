@@ -5,11 +5,13 @@ The React app calls these endpoints.
 
 from django.urls import include, path
 
+from user.api import email_verification_views
 from user.api import password_reset_views
 from user.api import catalog_views
 from user.api import views
 from user.api import admin_views
 from user.api import attribute_proposal_views
+from user.api import availability_views
 from user.api import analytics_views
 from user.api import campaign_views
 from user.api import consent_views
@@ -28,6 +30,7 @@ from user.api import search_map_views
 from user.api import strategy_views
 from user.api import trade_views
 from user.api import pilotage_views
+from user.api import supplier_dashboard_summary_views
 
 urlpatterns = [
     path("stats", views.PlatformStatsView.as_view(), name="api_stats"),
@@ -49,6 +52,16 @@ urlpatterns = [
     ),
     path("categories/", views.CategoryListView.as_view(), name="api_categories"),
     path("subcategories/", views.SubCategoryListView.as_view(), name="api_subcategories"),
+    path(
+        'supplier/availability/heartbeat/',
+        availability_views.SupplierAvailabilityHeartbeatView.as_view(),
+        name='api_supplier_availability_heartbeat',
+    ),
+    path(
+        'suppliers/<int:pk>/availability/',
+        availability_views.SupplierAvailabilityView.as_view(),
+        name='api_supplier_availability',
+    ),
     path("suppliers/", views.SupplierListView.as_view(), name="api_suppliers"),
     path("suppliers/<int:pk>/", views.SupplierDetailView.as_view(), name="api_supplier_detail"),
     path(
@@ -134,6 +147,16 @@ urlpatterns = [
     path("auth/logout/", views.LogoutView.as_view(), name="api_logout"),
     path("auth/register/", views.RegisterView.as_view(), name="api_register"),
     path(
+        "auth/verify-email/<str:token>/",
+        email_verification_views.VerifyEmailView.as_view(),
+        name="api_verify_email",
+    ),
+    path(
+        "auth/resend-verification/",
+        email_verification_views.ResendVerificationView.as_view(),
+        name="api_resend_verification",
+    ),
+    path(
         "auth/password-reset/",
         password_reset_views.PasswordResetRequestView.as_view(),
         name="api_password_reset",
@@ -212,11 +235,6 @@ urlpatterns = [
         name="api_quote_demand_candidates",
     ),
     path(
-        "quote-demands/cooldown/",
-        quote_demand_views.QuoteDemandCooldownView.as_view(),
-        name="api_quote_demand_cooldown",
-    ),
-    path(
         "quote-demands/",
         quote_demand_views.BuyerQuoteDemandListCreateView.as_view(),
         name="api_quote_demands",
@@ -242,24 +260,9 @@ urlpatterns = [
         name="api_quote_demand_convert_to_order",
     ),
     path(
-        "quote-demands/<int:pk>/relaunch/",
-        quote_demand_views.BuyerQuoteDemandRelaunchView.as_view(),
-        name="api_quote_demand_relaunch",
-    ),
-    path(
         "supplier/quote-demands/",
         quote_demand_views.SupplierQuoteDemandListView.as_view(),
         name="api_supplier_quote_demands",
-    ),
-    path(
-        "supplier/opportunities/",
-        quote_demand_views.SupplierOpportunityListView.as_view(),
-        name="api_supplier_opportunities",
-    ),
-    path(
-        "supplier/opportunities/<int:pk>/unlock/",
-        quote_demand_views.SupplierOpportunityUnlockView.as_view(),
-        name="api_supplier_opportunity_unlock",
     ),
     path(
         "supplier/quote-demands/<int:pk>/respond/",
@@ -548,6 +551,7 @@ urlpatterns = [
     ),
     path("category-attributes/", views.CategoryAttributesView.as_view(), name="api_category_attributes"),
     path("newsletter/", views.NewsletterView.as_view(), name="api_newsletter"),
+    path("supplier/dashboard/summary/", supplier_dashboard_summary_views.SupplierDashboardSummaryView.as_view(), name="api_supplier_dashboard_summary"),
     path("supplier/dashboard/", views.SupplierDashboardView.as_view(), name="api_supplier_dashboard"),
     path(
         "supplier/market/",

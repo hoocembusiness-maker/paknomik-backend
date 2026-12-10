@@ -21,12 +21,16 @@ from django.conf import settings  # type: ignore
 from django.contrib.staticfiles.urls import staticfiles_urlpatterns
 from django.views.static import serve
 
+from pakmedia import views as pakmedia_views
 from user.oauth_views import GoogleOAuthLoginView
 urlpatterns = [
     path('admin/', admin.site.urls)
     ,path('',include('home.urls')),
     path('',include('user.urls')),
+    path('api/pakmedia/', include('pakmedia.urls')),
     path('api/', include('user.api.urls')),
+    path('pakmedia/<slug:slug>/', pakmedia_views.post_page, name='pakmedia_page'),
+    path('sitemap.xml', pakmedia_views.sitemap, name='sitemap'),
     path('auth/', include('django.contrib.auth.urls')),
 ]
 if settings.DEBUG:

@@ -18,6 +18,8 @@ from buyer_space.wallet import debit_for_service, grant_company_registration, re
 from user.models import AppNotification, Category, QuoteDemand, RFQRequest, SampleRequest
 from user.tests_crm_pragmadinar import make_supplier, make_supplier_user
 
+from user.models import Supplier
+
 User = get_user_model()
 
 
@@ -524,12 +526,14 @@ class ExistingFlowTests(TestCase):
         child = Category.objects.create(name_en="Sachet", name_fr="Sachet", slug="fiche-sachet", parent=family, level=2)
         project = PackagingProject.objects.create(account=user.buyer_account, name="Biscuits", created_by=user, need="Protéger")
         item = PackagingItem.objects.create(project=project, name="Sachet 200 g", target_quantity=500)
+        supplier = Supplier.objects.create(company_name="fiche", email="fiche@sup.test")
         client = APIClient()
         client.force_authenticate(user)
         created = client.post(
             reverse("api_quote_demands"),
             {
-                "kind": "public",
+                "kind": "private",
+                "selectedSupplierIds": [supplier.id],
                 "categoryId": family.id,
                 "subcategoryId": child.id,
                 "quantity": 500,
@@ -563,12 +567,14 @@ class ExistingFlowTests(TestCase):
         item = PackagingItem.objects.create(
             project=project, name="Boîte 250 g", material="Carton", target_quantity=100
         )
+        supplier = Supplier.objects.create(company_name="reval", email="reval@sup.test")
         client = APIClient()
         client.force_authenticate(user)
         created = client.post(
             reverse("api_quote_demands"),
             {
-                "kind": "public",
+                "kind": "private",
+                "selectedSupplierIds": [supplier.id],
                 "categoryId": family.id,
                 "subcategoryId": child.id,
                 "quantity": 100,

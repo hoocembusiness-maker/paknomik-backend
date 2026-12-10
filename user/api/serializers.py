@@ -10,6 +10,7 @@ from decimal import Decimal
 
 from django.db import transaction
 from django.db.models import Count, Q
+from django.db.models.manager import BaseManager
 from django.utils import timezone
 
 from user.attribute_proposals import (
@@ -18,6 +19,7 @@ from user.attribute_proposals import (
     proposed_attribute_payload,
     resolve_product_attribute_items,
 )
+from user.availability import get_availability_for_suppliers, get_supplier_availability
 from user.category_tree import subcategory_belongs_to_category
 from user.order_reviews import RATEABLE_STATUSES, delivery_review_stats
 from user.order_workflow import (
@@ -1138,7 +1140,15 @@ class SubCategorySerializer(serializers.ModelSerializer):
         return is_service_category(obj)
 
 
+class SupplierAvailabilityListSerializer(serializers.ListSerializer):
+    def to_representation(self, data):
+        suppliers = list(data.all() if isinstance(data, BaseManager) else data)
+        get_availability_for_suppliers(suppliers)
+        return super().to_representation(suppliers)
+
+
 class SupplierListSerializer(serializers.ModelSerializer):
+    availability = serializers.SerializerMethodField()
     companyName = serializers.CharField(source="company_name")
     tagline = serializers.SerializerMethodField()
     location = serializers.SerializerMethodField()
@@ -1170,8 +1180,10 @@ class SupplierListSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Supplier
+        list_serializer_class = SupplierAvailabilityListSerializer
         fields = [
             "id",
+            "availability",
             "companyName",
             "tagline",
             "location",
@@ -1197,6 +1209,15 @@ class SupplierListSerializer(serializers.ModelSerializer):
             "responseTime",
             "website",
         ]
+
+    def get_availability(self, obj):
+        payload = getattr(obj, 'availability', None)
+        if payload is None:
+            payload = get_supplier_availability(obj)
+        return {
+            key: payload[key]
+            for key in ('status', 'label_key', 'next_change_at', 'return_date', 'timezone')
+        }
 
     def get_tagline(self, obj):
         if obj.type:
@@ -1321,6 +1342,8 @@ class SupplierProductSerializer(serializers.ModelSerializer):
     moq = serializers.SerializerMethodField()
     leadTimeDays = serializers.IntegerField(source="lead_time_days")
     listingType = serializers.CharField(source="listing_type", read_only=True)
+    offerMode = serializers.CharField(source='offer_mode', read_only=True)
+    isMixed = serializers.BooleanField(source='is_mixed', read_only=True)
     priceFrom = serializers.SerializerMethodField()
     priceBadge = serializers.SerializerMethodField()
     delivery = serializers.SerializerMethodField()
@@ -1344,6 +1367,8 @@ class SupplierProductSerializer(serializers.ModelSerializer):
             "moq",
             "leadTimeDays",
             "listingType",
+            "offerMode",
+            "isMixed",
             "priceFrom",
             "priceBadge",
             "delivery",
@@ -1788,6 +1813,7 @@ class SupplierDetailSerializer(SupplierListSerializer):
     class Meta(SupplierListSerializer.Meta):
         fields = [
             "id",
+            "availability",
             "companyName",
             "tagline",
             "type",
@@ -1957,6 +1983,8 @@ class ProductListSerializer(serializers.ModelSerializer):
     )
     subcategoryId = serializers.IntegerField(source="subcategory_id", allow_null=True, read_only=True)
     listingType = serializers.CharField(source="listing_type", read_only=True)
+    offerMode = serializers.CharField(source='offer_mode', read_only=True)
+    isMixed = serializers.BooleanField(source='is_mixed', read_only=True)
 
     class Meta:
         model = Product
@@ -1964,6 +1992,8 @@ class ProductListSerializer(serializers.ModelSerializer):
             "id",
             "name",
             "listingType",
+            "offerMode",
+            "isMixed",
             "supplierId",
             "supplierName",
             "supplierLogo",

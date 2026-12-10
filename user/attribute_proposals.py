@@ -300,6 +300,7 @@ def serialize_proposal(proposal) -> dict:
         "attributeType": attribute.attribute_type,
         "unitSymbol": attribute.unit.symbol if attribute.unit_id else "",
         "status": proposal.status,
+        "mergedIntoId": proposal.merged_into_id,
         "categoryId": proposal.category_id,
         "categoryLabel": _category_label(proposal.category),
         "supplierId": proposal.supplier_id,
@@ -383,7 +384,46 @@ def generalize_proposal(proposal, *, name: str, attribute_type: str, unit_symbol
 def reject_proposal(proposal):
     if proposal.status == TechnicalAttributeProposal.GENERALIZED:
         raise ValueError("Un attribut du catalogue ne peut pas être refusé ici.")
+    if proposal.status == TechnicalAttributeProposal.MERGED:
+        raise ValueError("Une proposition déjà fusionnée ne peut pas être refusée.")
     proposal.status = TechnicalAttributeProposal.REJECTED
     proposal.reviewed_at = timezone.now()
     proposal.save(update_fields=["status", "reviewed_at"])
     return proposal.attribute
+
+
+@transaction.atomic
+def merge_proposal(proposal, target_attribute):
+    """Merge a supplier-proposed attribute into an existing catalog attribute."""
+    if proposal.status == TechnicalAttributeProposal.GENERALIZED:
+        raise ValueError("Cet attribut fait déjà partie du catalogue.")
+    if proposal.status == TechnicalAttributeProposal.MERGED:
+        raise ValueError("Cette proposition a déjà été fusionnée.")
+    if target_attribute is None:
+        raise ValueError("Choisissez la caractéristique catalogue cible.")
+    if target_attribute.id == proposal.attribute_id:
+        raise ValueError("Impossible de fusionner une caractéristique avec elle-même.")
+
+    linked = CategoryAttribute.objects.filter(
+        category=proposal.category,
+        attribute=target_attribute,
+    ).exists()
+    if not linked:
+        # Allow merge into parent/shared catalog attrs already visible on category tree
+        parent = proposal.category.parent
+        if parent is None or not CategoryAttribute.objects.filter(
+            category=parent, attribute=target_attribute
+        ).exists():
+            raise ValueError(
+                "La caractéristique cible n'appartient pas à cette catégorie."
+            )
+
+    source = proposal.attribute
+    _move_values(source, target_attribute)
+    proposal.status = TechnicalAttributeProposal.MERGED
+    proposal.merged_into = target_attribute
+    proposal.reviewed_at = timezone.now()
+    proposal.save(update_fields=["status", "merged_into", "reviewed_at"])
+    # Keep the private attribute row so the proposal audit trail remains;
+    # product values now point at the catalog target.
+    return target_attribute

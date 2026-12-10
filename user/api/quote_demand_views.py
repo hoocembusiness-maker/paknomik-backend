@@ -7,14 +7,15 @@ import logging
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 
+from django.conf import settings
 from django.core.mail import send_mail
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Prefetch, Q
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -50,25 +51,18 @@ from user.pragmadinar import (
     CATALOG_SERVICES,
     LISTING_CLASS_LABELS,
     LISTING_CLASS_ORDER,
-    OPPORTUNITY_SERVICE_CODE,
-    PUBLIC_QUOTE_ENGAGED_CAP,
-    QUOTE_PUBLIC_COOLDOWN_HOURS,
     UNBILLED_SERVICE_CODES,
     WELCOME_SPLIT_PERCENT,
     access_label,
     format_cost_label,
     format_pragmadinar_amount,
     get_supplier_plan_code,
-    opportunity_unlock_cost,
     on_price_list,
     seed_pragmadinar_catalog,
     tariff_display_cost,
     wallet_payload,
 )
 from user.quote_market import (
-    PUBLIC_MARKET_DAYS,
-    buyer_can_relaunch,
-    expire_stale_public_market_listings,
     initial_market_fields,
 )
 from user.proposal_commerce import (
@@ -126,16 +120,6 @@ def _notify(user, kind, title, body, link, demand=None):
     )
 
 
-def _close_if_cap_reached(demand):
-    if (
-        demand.kind == QuoteDemand.Kind.PUBLIC
-        and demand.status == QuoteDemand.Status.OPEN
-        and demand.engagements.count() >= PUBLIC_QUOTE_ENGAGED_CAP
-    ):
-        demand.status = QuoteDemand.Status.CLOSED
-        demand.save(update_fields=["status", "updated_at"])
-
-
 def _mark_engaged(demand, supplier, source, *, paid_amount=0, ledger=None):
     engagement, created = QuoteDemandEngagement.objects.get_or_create(
         demand=demand,
@@ -147,8 +131,7 @@ def _mark_engaged(demand, supplier, source, *, paid_amount=0, ledger=None):
         },
     )
     if created:
-        _close_if_cap_reached(demand)
-        # Joining a public demand is a lead, not an authorised contact: the
+        # An engagement is a lead, not an authorised contact: the
         # buyer's coordinates stay masked until consent.
         crm.sync_from_quote_demand(
             demand,
@@ -249,22 +232,6 @@ def _supplier_workflow_status(demand, supplier, my_proposal):
     return "sent"
 
 
-def _can_respond_opportunity(demand, supplier):
-    if demand.kind != QuoteDemand.Kind.PUBLIC:
-        return False
-    if demand.status != QuoteDemand.Status.OPEN:
-        return False
-    if not demand.visible_on_market or demand.admin_queue:
-        return False
-    if _is_selected(demand, supplier.id) or _is_engaged(demand, supplier.id):
-        return False
-    if demand.engagements.count() >= PUBLIC_QUOTE_ENGAGED_CAP:
-        return False
-    if demand.proposals.filter(supplier=supplier).exists():
-        return False
-    return _supplier_matches_demand_category(demand, supplier)
-
-
 AUDITED_PROPOSAL_ACTIONS = {
     QuoteProposalEvent.Action.SENT,
     QuoteProposalEvent.Action.REVISED,
@@ -343,17 +310,7 @@ def _supplier_can_respond(demand, supplier):
     existing = demand.proposals.filter(supplier=supplier).first()
     if existing:
         return _proposal_editable(existing)
-    if _is_selected(demand, supplier.id) or _is_engaged(demand, supplier.id):
-        return True
-    if (
-        demand.kind == QuoteDemand.Kind.PUBLIC
-        and demand.status == QuoteDemand.Status.OPEN
-        and demand.visible_on_market
-        and not demand.admin_queue
-        and demand.engagements.count() < PUBLIC_QUOTE_ENGAGED_CAP
-    ):
-        return _supplier_matches_demand_category(demand, supplier)
-    return False
+    return _is_selected(demand, supplier.id) or _is_engaged(demand, supplier.id)
 
 
 def _serialize_supplier_brief(supplier):
@@ -450,7 +407,6 @@ def _serialize_demand(demand, request, *, viewer="buyer", supplier=None):
         "destinationCity": demand.destination_city,
         "createdAt": demand.created_at.isoformat(),
         "engagedCount": engaged_count,
-        "engagedCap": PUBLIC_QUOTE_ENGAGED_CAP,
         "selectedSupplierIds": selected_ids,
         "selectedCount": len(selected_ids),
         "visibleOnMarket": demand.visible_on_market,
@@ -459,8 +415,6 @@ def _serialize_demand(demand, request, *, viewer="buyer", supplier=None):
         if demand.market_published_at
         else None,
         "marketRemovedReason": demand.market_removed_reason or None,
-        "canRelaunch": buyer_can_relaunch(demand),
-        "marketDays": PUBLIC_MARKET_DAYS,
         "fromPaksuites": bool(demand.paksuites_component_id or demand.catalogue_line_id),
         "paksuitesOptionTitle": (
             demand.paksuites_component.option.title
@@ -502,14 +456,8 @@ def _serialize_demand(demand, request, *, viewer="buyer", supplier=None):
         )
         payload.update(_buyer_contact_payload(demand, request, supplier))
         payload["canRespond"] = _supplier_can_respond(demand, supplier)
-        payload["canRespondOpportunity"] = _can_respond_opportunity(demand, supplier)
         payload["plan"] = get_supplier_plan_code(supplier)
-        if demand.kind == QuoteDemand.Kind.PUBLIC:
-            payload["banner"] = (
-                f"Demande publique — {engaged_count}/{PUBLIC_QUOTE_ENGAGED_CAP} "
-                "fournisseurs engagés"
-            )
-        elif demand.paksuites_component_id:
+        if demand.paksuites_component_id:
             payload["banner"] = (
                 "PakSuites — cette demande fait partie d'une solution d'emballage Paknomik"
             )
@@ -711,35 +659,6 @@ def _parse_id_list(raw):
     return list(dict.fromkeys(ids))
 
 
-def _public_cooldown_payload(buyer):
-    cutoff = timezone.now() - timedelta(hours=QUOTE_PUBLIC_COOLDOWN_HOURS)
-    last = (
-        QuoteDemand.objects.filter(
-            buyer=buyer,
-            kind=QuoteDemand.Kind.PUBLIC,
-            created_at__gte=cutoff,
-        )
-        .order_by("-created_at")
-        .first()
-    )
-    if not last:
-        return None
-    available_at = last.created_at + timedelta(hours=QUOTE_PUBLIC_COOLDOWN_HOURS)
-    remaining = available_at - timezone.now()
-    hours = max(1, int(remaining.total_seconds() // 3600))
-    return {
-        "error": (
-            f"Une demande publique ne peut être créée que toutes les "
-            f"{QUOTE_PUBLIC_COOLDOWN_HOURS} h. Prochaine publication dans "
-            f"{hours} h."
-        ),
-        "code": "public_cooldown",
-        "nextAvailableAt": available_at.isoformat(),
-        "hoursRemaining": hours,
-        "cooldownHours": QUOTE_PUBLIC_COOLDOWN_HOURS,
-    }
-
-
 def _notify_selected_suppliers(demand, suppliers, *, origin="", origin_label=""):
     buyer_name = (
         demand.buyer.company_name
@@ -814,6 +733,8 @@ def _log_quote_created(demand, supplier_ids):
 
 
 class PragmadinarCatalogView(APIView):
+    permission_classes = [AllowAny]
+
     def get(self, request):
         if not PragmadinarService.objects.exists():
             seed_pragmadinar_catalog()
@@ -870,20 +791,10 @@ class PragmadinarCatalogView(APIView):
                     "isBilled": row.code not in UNBILLED_SERVICE_CODES,
                 }
             )
-        opportunity = next(
-            (s for s in services if s["code"] == OPPORTUNITY_SERVICE_CODE),
-            None,
-        )
         return Response(
             {
                 "plans": plans,
                 "services": services,
-                "opportunityServiceCode": OPPORTUNITY_SERVICE_CODE,
-                "opportunityCostPragmadinar": opportunity["costPragmadinar"]
-                if opportunity
-                else "10",
-                "publicCooldownHours": QUOTE_PUBLIC_COOLDOWN_HOURS,
-                "engagedCap": PUBLIC_QUOTE_ENGAGED_CAP,
                 "welcomePragmadinar": format_pragmadinar_amount(
                     supplier_welcome_pragmadinar()
                 ),
@@ -918,11 +829,6 @@ class SupplierWalletView(APIView):
             supplier=supplier,
             status=PragmadinarRechargeRequest.Status.PENDING,
         ).first()
-        opportunity_cost = "0"
-        try:
-            opportunity_cost = str(opportunity_unlock_cost())
-        except ValidationError:
-            opportunity_cost = "10"
         return Response(
             {
                 "balance": wallet["balance"],
@@ -932,8 +838,6 @@ class SupplierWalletView(APIView):
                 "wallets": wallet["wallets"],
                 "plan": get_supplier_plan_code(supplier),
                 "planUntil": None,
-                "opportunityCostPragmadinar": opportunity_cost,
-                "opportunityServiceCode": OPPORTUNITY_SERVICE_CODE,
                 "entries": entries,
                 "pendingRecharge": {
                     "id": pending.id,
@@ -957,6 +861,11 @@ class SupplierWalletRechargeView(APIView):
                 {"error": "Indiquez un montant de recharge positif."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if amount > settings.WALLET_RECHARGE_MAX_AMOUNT:
+            return Response(
+                {"error": f"Le montant maximal est {settings.WALLET_RECHARGE_MAX_AMOUNT}."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         note = (request.data.get("note") or "").strip()
         existing = PragmadinarRechargeRequest.objects.filter(
             supplier=supplier,
@@ -970,11 +879,18 @@ class SupplierWalletRechargeView(APIView):
                 },
                 status=status.HTTP_409_CONFLICT,
             )
-        recharge = PragmadinarRechargeRequest.objects.create(
-            supplier=supplier,
-            amount=amount,
-            note=note,
-        )
+        try:
+            with transaction.atomic():
+                recharge = PragmadinarRechargeRequest.objects.create(
+                    supplier=supplier,
+                    amount=amount,
+                    note=note,
+                )
+        except IntegrityError:
+            return Response(
+                {"error": "Une demande de recharge est déjà en attente."},
+                status=status.HTTP_409_CONFLICT,
+            )
         return Response(
             {
                 "success": True,
@@ -1033,20 +949,6 @@ class QuoteDemandCandidateSuppliersView(APIView):
         return Response([_serialize_supplier_brief(s) for s in suppliers])
 
 
-class QuoteDemandCooldownView(APIView):
-    permission_classes = [IsAuthenticated]
-
-    def get(self, request):
-        payload = _public_cooldown_payload(request.user)
-        return Response(
-            {
-                "canCreatePublic": payload is None,
-                "cooldownHours": QUOTE_PUBLIC_COOLDOWN_HOURS,
-                **(payload or {}),
-            }
-        )
-
-
 def _link_market_quote_to_dossier(user, demand, data):
     """Rattache un devis marché au projet ou à la fiche, si l'acheteur les possède."""
     raw_project = data.get("packagingProjectId")
@@ -1085,24 +987,24 @@ class BuyerQuoteDemandListCreateView(APIView):
     parser_classes = [MultiPartParser, FormParser, JSONParser]
 
     def get(self, request):
-        expire_stale_public_market_listings()
         demands = _demand_queryset().filter(buyer=request.user)
         return Response(
             [_serialize_demand(d, request, viewer="buyer") for d in demands]
         )
 
     def post(self, request):
-        kind = (request.data.get("kind") or QuoteDemand.Kind.PUBLIC).strip()
-        if kind not in (QuoteDemand.Kind.PUBLIC, QuoteDemand.Kind.PRIVATE):
+        kind = (request.data.get("kind") or QuoteDemand.Kind.PRIVATE).strip()
+        if kind != QuoteDemand.Kind.PRIVATE:
             return Response(
-                {"error": "kind doit être public ou private."},
+                {
+                    "error": (
+                        "Les demandes publiques ont été remplacées par les publications "
+                        "Pakmedia. Choisissez au moins un fournisseur."
+                    ),
+                    "code": "public_rfq_removed",
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
-
-        if kind == QuoteDemand.Kind.PUBLIC:
-            cooldown = _public_cooldown_payload(request.user)
-            if cooldown:
-                return Response(cooldown, status=status.HTTP_429_TOO_MANY_REQUESTS)
 
         try:
             category_id = _parse_int(request.data.get("categoryId"), "categoryId", True)
@@ -1146,7 +1048,7 @@ class BuyerQuoteDemandListCreateView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        if kind == QuoteDemand.Kind.PRIVATE and not selected_ids:
+        if not selected_ids:
             return Response(
                 {"error": "Une demande privée doit cibler au moins un fournisseur."},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -1251,71 +1153,11 @@ class BuyerQuoteDemandListCreateView(APIView):
             {
                 "success": True,
                 "id": demand.id,
-                "message": (
-                    "Votre demande de devis privée a été envoyée."
-                    if kind == QuoteDemand.Kind.PRIVATE
-                    else (
-                        "Votre demande est enregistrée et transmise aux fournisseurs "
-                        "sélectionnés (hors marché public)."
-                        if selected_ids
-                        else "Votre demande de devis publique est visible sur le marché "
-                        f"pour {PUBLIC_MARKET_DAYS} jours."
-                    )
-                ),
+                "message": "Votre demande de devis privée a été envoyée.",
                 "notifiedSupplierCount": len(suppliers),
                 "demand": _serialize_demand(demand, request, viewer="buyer"),
             },
             status=status.HTTP_201_CREATED,
-        )
-
-
-class BuyerQuoteDemandRelaunchView(APIView):
-    permission_classes = [IsAuthenticated]
-
-    def post(self, request, pk):
-        demand = _demand_queryset().filter(pk=pk, buyer=request.user).first()
-        if not demand:
-            return Response(
-                {"error": "Demande introuvable."},
-                status=status.HTTP_404_NOT_FOUND,
-            )
-        if not buyer_can_relaunch(demand):
-            return Response(
-                {
-                    "error": (
-                        "Cette demande ne peut pas être remise sur le marché "
-                        "(déjà visible, résolue ou privée)."
-                    ),
-                    "code": "relaunch_not_allowed",
-                },
-                status=status.HTTP_409_CONFLICT,
-            )
-        now = timezone.now()
-        demand.visible_on_market = True
-        demand.market_published_at = now
-        demand.admin_queue = False
-        demand.market_removed_reason = ""
-        if demand.status == QuoteDemand.Status.CLOSED:
-            demand.status = QuoteDemand.Status.OPEN
-        demand.save(
-            update_fields=[
-                "visible_on_market",
-                "market_published_at",
-                "admin_queue",
-                "market_removed_reason",
-                "status",
-                "updated_at",
-            ]
-        )
-        demand = _demand_queryset().get(pk=demand.pk)
-        return Response(
-            {
-                "success": True,
-                "message": (
-                    f"Demande republiée sur le marché pour {PUBLIC_MARKET_DAYS} jours."
-                ),
-                "demand": _serialize_demand(demand, request, viewer="buyer"),
-            }
         )
 
 
@@ -1872,99 +1714,6 @@ def _supplier_paksuites_performance(supplier):
     }
 
 
-class SupplierOpportunityListView(APIView):
-    permission_classes = [IsAuthenticated]
-
-    def get(self, request):
-        supplier = _require_supplier(request)
-        expire_stale_public_market_listings()
-        category_ids, subcategory_ids = _supplier_category_ids(supplier)
-
-        qs = _demand_queryset().filter(
-            kind=QuoteDemand.Kind.PUBLIC,
-            status=QuoteDemand.Status.OPEN,
-            visible_on_market=True,
-            admin_queue=False,
-        )
-        if subcategory_ids or category_ids:
-            qs = qs.filter(
-                Q(subcategory_id__in=subcategory_ids) | Q(category_id__in=category_ids)
-            )
-        else:
-            qs = qs.none()
-
-        qs = qs.exclude(selections__supplier=supplier).exclude(
-            engagements__supplier=supplier
-        ).distinct()
-
-        wilaya_filter = request.query_params.get("wilaya")
-        if wilaya_filter == "1" and supplier.wilaya:
-            qs = qs.filter(Q(wilaya="") | Q(wilaya=supplier.wilaya))
-
-        plan_code = get_supplier_plan_code(supplier)
-        return Response(
-            {
-                "opportunityCostPragmadinar": "0",
-                "opportunityServiceCode": OPPORTUNITY_SERVICE_CODE,
-                "unlockEnabled": True,
-                "participationFree": True,
-                "plan": plan_code,
-                "businessUnlockFree": True,
-                "results": [
-                    _serialize_demand(d, request, viewer="supplier", supplier=supplier)
-                    for d in qs
-                ],
-            }
-        )
-
-
-class SupplierOpportunityUnlockView(APIView):
-    permission_classes = [IsAuthenticated]
-
-    def post(self, request, pk):
-        supplier = _require_supplier(request)
-        demand = _demand_queryset().filter(pk=pk).first()
-        if not demand or demand.kind != QuoteDemand.Kind.PUBLIC:
-            return Response(
-                {"error": "Opportunité introuvable."},
-                status=status.HTTP_404_NOT_FOUND,
-            )
-        if demand.status != QuoteDemand.Status.OPEN:
-            return Response(
-                {"error": "Cette demande n'est plus ouverte."},
-                status=status.HTTP_409_CONFLICT,
-            )
-        if _is_selected(demand, supplier.id) or _is_engaged(demand, supplier.id):
-            return Response(
-                _serialize_demand(demand, request, viewer="supplier", supplier=supplier)
-            )
-        if demand.engagements.count() >= PUBLIC_QUOTE_ENGAGED_CAP:
-            return Response(
-                {"error": "Le plafond de 4 fournisseurs engagés est atteint."},
-                status=status.HTTP_409_CONFLICT,
-            )
-        if not demand.visible_on_market or demand.admin_queue:
-            return Response(
-                {"error": "Cette demande n'est plus sur le marché public."},
-                status=status.HTTP_409_CONFLICT,
-            )
-        if not _supplier_matches_demand_category(demand, supplier):
-            return Response(
-                {
-                    "error": "Cette demande ne correspond pas à vos catégories.",
-                    "code": "category_mismatch",
-                },
-                status=status.HTTP_403_FORBIDDEN,
-            )
-
-        # Participation in a public demand is free for every eligible supplier.
-        _mark_engaged(demand, supplier, QuoteDemandEngagement.Source.PUBLIC_JOINED)
-        demand = _demand_queryset().get(pk=demand.pk)
-        return Response(
-            _serialize_demand(demand, request, viewer="supplier", supplier=supplier)
-        )
-
-
 class SupplierQuoteDemandRespondView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -2073,19 +1822,6 @@ class SupplierQuoteDemandRespondView(APIView):
                     ),
                 },
                 status=status.HTTP_200_OK if existing else status.HTTP_201_CREATED,
-            )
-
-        if (
-            not _is_selected(demand, supplier.id)
-            and not _is_engaged(demand, supplier.id)
-            and demand.engagements.count() >= PUBLIC_QUOTE_ENGAGED_CAP
-        ):
-            return Response(
-                {
-                    "error": "Le plafond de 4 fournisseurs engagés est atteint.",
-                    "code": "engaged_cap_reached",
-                },
-                status=status.HTTP_409_CONFLICT,
             )
 
         is_revision = previous_status == QuoteProposal.Status.REVISION_REQUESTED

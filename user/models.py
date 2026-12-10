@@ -27,7 +27,16 @@ class User(AbstractUser):
 
     email = models.EmailField(unique=True)
     is_verified_client = models.BooleanField(default=False)
-    
+    email_verified = models.BooleanField(
+        default=False,
+        help_text="True once the user clicked the signed link sent to their email.",
+    )
+    supplier_claim_pending = models.BooleanField(
+        default=False,
+        help_text="Registered as supplier with an email that already has a supplier "
+        "profile; an admin must approve before the link is made.",
+    )
+
     company_name = models.CharField(max_length=255, blank=True, null=True)
     nature_of_activity = models.CharField(max_length=100, blank=True, null=True)
     annual_purchase_volume = models.CharField(max_length=100, blank=True, null=True)
@@ -244,10 +253,12 @@ class TechnicalAttributeProposal(models.Model):
     PENDING = "pending"
     GENERALIZED = "generalized"
     REJECTED = "rejected"
+    MERGED = "merged"
     STATUSES = (
         (PENDING, "En attente"),
         (GENERALIZED, "Généralisé"),
         (REJECTED, "Refusé"),
+        (MERGED, "Fusionné"),
     )
 
     attribute = models.OneToOneField(
@@ -267,6 +278,13 @@ class TechnicalAttributeProposal(models.Model):
     )
     status = models.CharField(
         max_length=16, choices=STATUSES, default=PENDING, db_index=True
+    )
+    merged_into = models.ForeignKey(
+        TechnicalAttribute,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="merged_proposals",
     )
     created_at = models.DateTimeField(auto_now_add=True)
     reviewed_at = models.DateTimeField(null=True, blank=True)
@@ -756,6 +774,152 @@ class SupplierScore(models.Model):
         return f"{self.supplier.company_name} — {self.score_total}"
 
 
+def _score_v2_launch_weights():
+    return {
+        "catalog": 30,
+        "responsivity": 25,
+        "commercial": 20,
+        "profile": 15,
+        "presence": 10,
+    }
+
+
+def _score_v2_maturity_weights():
+    return {
+        "catalog": 25,
+        "responsivity": 25,
+        "commercial": 35,
+        "profile": 10,
+        "presence": 5,
+    }
+
+
+def _score_v2_parameters():
+    return {
+        "windows_days": {
+            "catalog": 180,
+            "responsivity": 90,
+            "commercial": 180,
+            "presence": 30,
+        },
+        "maturity_change_limit_per_month": "0.1",
+        "catalog_target_products": 10,
+        "catalog_freshness_days": 180,
+        "responsivity_24h_hours": 24,
+        "responsivity_fast_hours": 1,
+        "responsivity_slow_hours": 48,
+        "quote_response_hours": 48,
+        "smoothing_k": 3,
+        "smoothing_prior": "0.5",
+        "minimum_reply_characters": 3,
+        "favorite_commercial_cap_fraction": "0.2",
+        "annual_leave_days": 14,
+        "event_validation_delay_hours": 48,
+    }
+
+
+def _score_v2_catalog_field_weights():
+    return {
+        "name": 10,
+        "description": 10,
+        "subcategory": 10,
+        "price": 15,
+        "images": 20,
+        "keywords_markets": 10,
+        "technical_attributes": 25,
+    }
+
+
+class ScoreConfig(models.Model):
+    """Versioned, admin-managed configuration for Paknomik Score v2."""
+
+    class Mode(models.TextChoices):
+        OFF = "off", "Off"
+        SHADOW = "shadow", "Shadow"
+        LIVE = "live", "Live"
+
+    version = models.PositiveIntegerField(default=0, unique=True)
+    mode = models.CharField(max_length=8, choices=Mode.choices, default=Mode.OFF)
+    launch_weights = models.JSONField(default=_score_v2_launch_weights)
+    maturity_weights = models.JSONField(default=_score_v2_maturity_weights)
+    maturity_threshold_orders_90d = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        help_text=(
+            "Nombre de commandes confirmées sur 90 jours nécessaire pour atteindre "
+            "le profil maturité. Vide = profil lancement, m = 0."
+        ),
+    )
+    parameters = models.JSONField(default=_score_v2_parameters)
+    catalog_field_weights = models.JSONField(default=_score_v2_catalog_field_weights)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-version"]
+        verbose_name = "Paknomik Score configuration"
+        verbose_name_plural = "Paknomik Score configurations"
+
+    def clean(self):
+        from django.core.exceptions import ValidationError
+
+        expected_pillars = {"catalog", "responsivity", "commercial", "profile", "presence"}
+        errors = {}
+        for field in ("launch_weights", "maturity_weights"):
+            weights = getattr(self, field, None)
+            if not isinstance(weights, dict) or set(weights) != expected_pillars:
+                errors[field] = "Provide exactly the five Paknomik Score pillars."
+                continue
+            values = list(weights.values())
+            if any(type(value) is not int for value in values):
+                errors[field] = "Pillar weights must be whole percentage points."
+                continue
+            if any(value < 5 or value > 35 for value in values):
+                errors[field] = "Each pillar weight must be between 5 and 35."
+            elif sum(values) != 100:
+                errors[field] = "Pillar weights must total 100."
+
+        field_weights = self.catalog_field_weights
+        if (
+            not isinstance(field_weights, dict)
+            or set(field_weights) != {
+                "name",
+                "description",
+                "subcategory",
+                "price",
+                "images",
+                "keywords_markets",
+                "technical_attributes",
+            }
+            or any(type(value) is not int or value < 0 for value in field_weights.values())
+            or sum(field_weights.values()) != 100
+        ):
+            errors["catalog_field_weights"] = "Catalog field weights must total 100."
+
+        if (
+            self.maturity_threshold_orders_90d is not None
+            and self.maturity_threshold_orders_90d <= 0
+        ):
+            errors["maturity_threshold_orders_90d"] = (
+                "Set a positive threshold or leave it empty to use the launch profile."
+            )
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        if not self.version:
+            latest = (
+                type(self)
+                .objects.order_by("-version")
+                .values_list("version", flat=True)
+                .first()
+            )
+            self.version = (latest or 0) + 1
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"Paknomik Score v2 — configuration {self.version} ({self.mode})"
+
+
 class SupplierSettings(models.Model):
     """Per-supplier configuration: FAQ, card design, listing fields, proposal template."""
 
@@ -781,6 +945,148 @@ class SupplierSettings(models.Model):
 
     def __str__(self):
         return f"Settings — {self.supplier.company_name}"
+
+
+class SupplierAvailabilitySettings(models.Model):
+    supplier = models.OneToOneField(
+        Supplier,
+        on_delete=models.CASCADE,
+        related_name="availability_settings",
+    )
+    timezone = models.CharField(
+        max_length=64,
+        blank=True,
+        default="",
+        help_text="Nom IANA ; vide = fuseau horaire de la plateforme.",
+    )
+    show_online = models.BooleanField(default=True)
+    uses_default_hours = models.BooleanField(
+        default=True,
+        help_text="Use the platform schedule until the supplier sets custom working hours.",
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Supplier availability settings"
+        verbose_name_plural = "Supplier availability settings"
+
+    def clean(self):
+        from django.core.exceptions import ValidationError
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        if self.timezone:
+            try:
+                ZoneInfo(self.timezone)
+            except (ZoneInfoNotFoundError, ValueError):
+                raise ValidationError({"timezone": "Enter a valid IANA timezone."})
+
+    def __str__(self):
+        return f"Availability — {self.supplier.company_name}"
+
+
+class WorkingHours(models.Model):
+    WEEKDAY_CHOICES = (
+        (1, "Monday"),
+        (2, "Tuesday"),
+        (3, "Wednesday"),
+        (4, "Thursday"),
+        (5, "Friday"),
+        (6, "Saturday"),
+        (7, "Sunday"),
+    )
+
+    supplier = models.ForeignKey(
+        Supplier,
+        on_delete=models.CASCADE,
+        related_name="working_hours",
+    )
+    weekday = models.PositiveSmallIntegerField(choices=WEEKDAY_CHOICES)
+    start = models.TimeField()
+    end = models.TimeField()
+
+    class Meta:
+        ordering = ["weekday", "start"]
+        constraints = [
+            models.CheckConstraint(
+                check=models.Q(start__lt=models.F("end")),
+                name="supplier_hours_start_before_end",
+            ),
+            models.UniqueConstraint(
+                fields=["supplier", "weekday", "start"],
+                name="supplier_hours_unique_start",
+            ),
+        ]
+
+    def clean(self):
+        from django.core.exceptions import ValidationError
+
+        errors = {}
+        if self.start and self.end and self.end <= self.start:
+            errors["end"] = "End time must be later than start time; overnight slots are not supported."
+        if self.supplier_id and self.weekday and self.start and self.end:
+            overlaps = type(self).objects.filter(
+                supplier_id=self.supplier_id,
+                weekday=self.weekday,
+                start__lt=self.end,
+                end__gt=self.start,
+            )
+            if self.pk:
+                overlaps = overlaps.exclude(pk=self.pk)
+            if overlaps.exists():
+                errors["start"] = "Working hour slots on the same day cannot overlap."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.supplier.company_name} — {self.get_weekday_display()} {self.start}-{self.end}"
+
+
+class LeavePeriod(models.Model):
+    supplier = models.ForeignKey(
+        Supplier,
+        on_delete=models.CASCADE,
+        related_name="leave_periods",
+    )
+    start_date = models.DateField()
+    end_date = models.DateField()
+    return_message = models.CharField(max_length=255, blank=True)
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-start_date", "-id"]
+        indexes = [models.Index(fields=["supplier", "start_date", "end_date"])]
+
+    def clean(self):
+        from django.core.exceptions import ValidationError
+
+        errors = {}
+        if self.start_date and self.end_date and self.end_date < self.start_date:
+            errors["end_date"] = "End date must be on or after the start date."
+        if self.supplier_id and self.start_date and self.end_date:
+            overlaps = type(self).objects.filter(
+                supplier_id=self.supplier_id,
+                cancelled_at__isnull=True,
+                start_date__lte=self.end_date,
+                end_date__gte=self.start_date,
+            )
+            if self.pk:
+                overlaps = overlaps.exclude(pk=self.pk)
+            if overlaps.exists():
+                errors["start_date"] = "Leave periods for the same supplier cannot overlap."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.supplier.company_name} — {self.start_date} to {self.end_date}"
 
 
 class Service(models.Model):
@@ -3098,6 +3404,13 @@ class PragmadinarRechargeRequest(models.Model):
     reviewed_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["supplier"],
+                condition=models.Q(status="pending"),
+                name="uniq_pending_recharge_per_supplier",
+            )
+        ]
         ordering = ["-created_at"]
         verbose_name = "Pragmadinar recharge request"
         verbose_name_plural = "Pragmadinar recharge requests"
@@ -3418,6 +3731,7 @@ class AppNotification(models.Model):
         PILOTAGE_TASK_ASSIGNED = "pilotage_task_assigned", "Tâche de pilotage affectée"
         PILOTAGE_TASK_BLOCKED = "pilotage_task_blocked", "Tâche de pilotage bloquée"
         SUPPLIER_RATED = "supplier_rated", "Note acheteur"
+        PAKMEDIA_MESSAGE = "pakmedia_message", "Message PakMedia"
 
     user = models.ForeignKey(
         User, on_delete=models.CASCADE, related_name="app_notifications"

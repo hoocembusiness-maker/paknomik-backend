@@ -50,13 +50,17 @@ from .models import (
     RFQRequestEvent,
     SupplierQuoteForm,
     RoleGrant,
+    ScoreConfig,
     SearchTag,
     Supplier,
+    SupplierAvailabilitySettings,
     SupplierMandate,
     TechnicalAttribute,
     TechnicalAttributeProposal,
     Unit,
     UsageCounter,
+    WorkingHours,
+    LeavePeriod,
     User,
     Event,
     Message,
@@ -123,6 +127,35 @@ class PlatformSettingAdmin(admin.ModelAdmin):
     def reseed_settings(self, request, queryset):
         seed_settings()
         self.message_user(request, "Réglages par défaut vérifiés.")
+
+
+@admin.register(ScoreConfig)
+class ScoreConfigAdmin(admin.ModelAdmin):
+    list_display = (
+        "version",
+        "mode",
+        "maturity_threshold_orders_90d",
+        "created_at",
+    )
+    list_display_links = None
+    exclude = ("version",)
+    ordering = ("-version",)
+
+    def has_change_permission(self, request, obj=None):
+        return obj is None
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def changelist_view(self, request, extra_context=None):
+        latest = ScoreConfig.objects.order_by("-version").first()
+        if latest and latest.maturity_threshold_orders_90d is None:
+            self.message_user(
+                request,
+                "Le seuil de maturité n'est pas configuré : le profil lancement sera utilisé (m = 0).",
+                level="WARNING",
+            )
+        return super().changelist_view(request, extra_context)
 
 
 @admin.register(PlanEntitlement)
@@ -282,15 +315,32 @@ class UserAdmin(BaseUserAdmin):
         'is_active',
         'created_at',
     )
-    list_filter = ('is_verified_client', 'is_active', 'is_staff')
+    list_filter = (
+        'is_verified_client',
+        'email_verified',
+        'supplier_claim_pending',
+        'is_active',
+        'is_staff',
+    )
     search_fields = ('email', 'username', 'company_name')
     ordering = ('-created_at',)
+    actions = ('approve_supplier_claims',)
+
+    @admin.action(description='Approve pending supplier claims (verified email required)')
+    def approve_supplier_claims(self, request, queryset):
+        from .email_verification import approve_supplier_claim
+
+        approved = sum(1 for user in queryset if approve_supplier_claim(user))
+        self.message_user(request, f'{approved} supplier claim(s) approved.')
+
     fieldsets = BaseUserAdmin.fieldsets + (
         (
             'Paknomik profile',
             {
                 'fields': (
                     'is_verified_client',
+                    'email_verified',
+                    'supplier_claim_pending',
                     'company_name',
                     'nature_of_activity',
                     'annual_purchase_volume',
@@ -373,10 +423,58 @@ class TechnicalAttributeAdmin(admin.ModelAdmin):
 
 @admin.register(TechnicalAttributeProposal)
 class TechnicalAttributeProposalAdmin(admin.ModelAdmin):
-    list_display = ("attribute", "supplier", "category", "status", "created_at")
+    list_display = (
+        "attribute",
+        "supplier",
+        "category",
+        "status",
+        "merged_into",
+        "created_at",
+    )
     list_filter = ("status",)
-    search_fields = ("attribute__name_fr", "attribute__name_en", "supplier__company_name")
-    raw_id_fields = ("attribute", "supplier", "category")
+    search_fields = (
+        "attribute__name_fr",
+        "attribute__name_en",
+        "supplier__company_name",
+    )
+    raw_id_fields = ("attribute", "supplier", "category", "merged_into")
+    actions = ("generalize_selected", "reject_selected")
+
+    @admin.action(description="Généraliser à la catégorie")
+    def generalize_selected(self, request, queryset):
+        from user.attribute_proposals import generalize_proposal
+
+        ok = 0
+        for proposal in queryset.select_related("attribute"):
+            if proposal.status != TechnicalAttributeProposal.PENDING:
+                continue
+            attr = proposal.attribute
+            try:
+                generalize_proposal(
+                    proposal,
+                    name=attr.name_fr or attr.name_en,
+                    attribute_type=attr.attribute_type,
+                    unit_symbol=attr.unit.symbol if attr.unit_id else "",
+                )
+                ok += 1
+            except ValueError:
+                continue
+        self.message_user(request, f"{ok} proposition(s) généralisée(s).")
+
+    @admin.action(description="Refuser")
+    def reject_selected(self, request, queryset):
+        from user.attribute_proposals import reject_proposal
+
+        ok = 0
+        for proposal in queryset:
+            if proposal.status != TechnicalAttributeProposal.PENDING:
+                continue
+            try:
+                reject_proposal(proposal)
+                ok += 1
+            except ValueError:
+                continue
+        self.message_user(request, f"{ok} proposition(s) refusée(s).")
 
 
 @admin.register(CategoryAttribute)
@@ -790,6 +888,29 @@ class QuoteFormTemplateAdmin(admin.ModelAdmin):
 class SupplierQuoteFormAdmin(admin.ModelAdmin):
     list_display = ("supplier", "template", "physical_customization", "updated_at")
     raw_id_fields = ("supplier", "template")
+
+
+@admin.register(SupplierAvailabilitySettings)
+class SupplierAvailabilitySettingsAdmin(admin.ModelAdmin):
+    list_display = ("supplier", "timezone", "show_online", "updated_at")
+    search_fields = ("supplier__company_name", "timezone")
+    raw_id_fields = ("supplier",)
+
+
+@admin.register(WorkingHours)
+class WorkingHoursAdmin(admin.ModelAdmin):
+    list_display = ("supplier", "weekday", "start", "end")
+    list_filter = ("weekday",)
+    search_fields = ("supplier__company_name",)
+    raw_id_fields = ("supplier",)
+
+
+@admin.register(LeavePeriod)
+class LeavePeriodAdmin(admin.ModelAdmin):
+    list_display = ("supplier", "start_date", "end_date", "cancelled_at")
+    list_filter = ("cancelled_at",)
+    search_fields = ("supplier__company_name",)
+    raw_id_fields = ("supplier",)
 
 
 @admin.register(RFQRequestEvent)

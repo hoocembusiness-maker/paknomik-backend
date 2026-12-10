@@ -1,0 +1,48 @@
+{% load static %}<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ post.title }} | PakMedia</title>
+  <meta name="description" content="{{ description }}">
+  <meta name="theme-color" content="#27AAE1">
+  <link rel="icon" type="image/png" href="{% static 'pakmedia/mark.png' %}">
+  <link rel="canonical" href="{{ url }}">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="PakMedia">
+  <meta property="og:title" content="{{ post.title }}">
+  <meta property="og:description" content="{{ description }}">
+  <meta property="og:url" content="{{ url }}">
+  {% if image %}<meta property="og:image" content="{{ image }}">{% endif %}
+  <script type="application/ld+json">{{ json_ld }}</script>
+  <style>
+    body { margin: 0; background: #f7fbfe; color: #261452; font: 16px/1.6 system-ui, sans-serif; overflow-wrap: break-word; }
+    header, main { max-width: 760px; margin: 0 auto; padding: 16px; }
+    header img { display: block; width: auto; height: 48px; max-width: 100%; }
+    article, section { margin-bottom: 16px; padding: 24px; background: #fff; border: 1px solid #d3eefa; border-radius: 25px 8px; }
+    article { border-top: 6px solid #27aae1; }
+    h1 { margin-top: 0; line-height: 1.25; }
+    article img { max-width: 100%; height: auto; border-radius: 8px; }
+    a.button { display: inline-block; padding: 10px 18px; background: #27aae1; color: #261452; font-weight: 700; text-decoration: none; border-radius: 18px 7px; }
+  </style>
+</head>
+<body>
+  <header>
+    <a href="/pakmedia"><img src="{% static 'pakmedia/logo.png' %}" alt="PakMedia" width="1295" height="332"></a>
+  </header>
+  <main>
+    <article>
+      <h1>{{ post.title }}</h1>
+      {{ post.body|linebreaks }}
+      {% for img in post.images.all %}<img src="{{ img.image.url }}" alt="{{ post.title }}">{% endfor %}
+      {% if post.product_id %}<p><a class="button" href="/product/{{ post.product_id }}/">Voir la fiche produit</a></p>{% endif %}
+    </article>
+    {% if comments %}
+    <section>
+      <h2>Commentaires</h2>
+      {% for author, body in comments %}<div><strong>{{ author }}</strong>{{ body|linebreaks }}</div>{% endfor %}
+    </section>
+    {% endif %}
+  </main>
+</body>
+</html>

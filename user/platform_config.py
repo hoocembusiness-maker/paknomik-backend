@@ -7,8 +7,10 @@ in admin; code reads them with `get_setting` instead of hardcoding.
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from decimal import Decimal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 #: key -> (default value as string, human label)
 DEFAULT_SETTINGS = {
@@ -89,6 +91,16 @@ DEFAULT_SETTINGS = {
         "0",
         "Anti-doublon apparition en recherche (0 = chaque chargement de résultats compte immédiatement)",
     ),
+    "availability_default_timezone": (
+        "Africa/Algiers",
+        "Fuseau horaire par défaut des horaires fournisseurs (nom IANA)",
+    ),
+    "availability_default_weekly_hours": (
+        '{"1":[["08:00","16:00"]],"2":[["08:00","16:00"]],'
+        '"3":[["08:00","16:00"]],"4":[["08:00","16:00"]],'
+        '"5":[],"6":[],"7":[["08:00","16:00"]]}',
+        "Horaires de plateforme par jour ISO (dimanche à jeudi, 08:00–16:00)",
+    ),
     "social_facebook_url": ("", "Lien de la page Facebook Paknomik"),
     "social_instagram_url": ("", "Lien du compte Instagram Paknomik"),
     "social_whatsapp_url": ("", "Lien WhatsApp Paknomik (wa.me)"),
@@ -101,6 +113,45 @@ def visit_dwell_seconds() -> int:
 
 def search_appearance_dedupe_seconds() -> int:
     return max(0, get_int("search_appearance_dedupe_seconds", 0))
+
+
+def availability_default_timezone() -> str:
+    value = str(get_setting("availability_default_timezone", "Africa/Algiers")).strip()
+    try:
+        ZoneInfo(value)
+    except (ZoneInfoNotFoundError, ValueError):
+        return "Africa/Algiers"
+    return value
+
+
+def availability_default_weekly_hours():
+    from user.availability import DEFAULT_WEEKLY_HOURS
+
+    try:
+        raw = get_setting("availability_default_weekly_hours")
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            raise ValueError
+        result = {}
+        for weekday in range(1, 8):
+            slots = payload.get(str(weekday), payload.get(weekday, []))
+            if not isinstance(slots, list):
+                raise ValueError
+            parsed = []
+            for slot in slots:
+                if not isinstance(slot, list) or len(slot) != 2:
+                    raise ValueError
+                start, end = (datetime.strptime(value, "%H:%M").time() for value in slot)
+                if end <= start:
+                    raise ValueError
+                parsed.append((start, end))
+            parsed.sort()
+            if any(parsed[index][1] > parsed[index + 1][0] for index in range(len(parsed) - 1)):
+                raise ValueError
+            result[weekday] = parsed
+        return result
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return DEFAULT_WEEKLY_HOURS
 
 
 def seed_settings():

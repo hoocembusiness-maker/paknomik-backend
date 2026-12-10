@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8"/>
+  <title>{{ document_title }}</title>
+  <style>
+{% include "user/pdf/_paknomik_page_css.html" %}
+    body {
+      font-family: Helvetica, Arial, sans-serif;
+      font-size: 10pt;
+      color: {{ body_text_color }};
+      line-height: 1.45;
+      margin: 0;
+      padding: 0;
+      background-color: {{ page_bg }};
+    }
+    table.brand-row { width: 100%; margin-bottom: 8px; }
+    table.brand-row td { vertical-align: middle; border: none; padding: 0; }
+    td.brand-logo-cell { width: 210px; }
+    .meta-right {
+      text-align: right;
+      color: {{ paknomik_accent }};
+      font-size: 9pt;
+      line-height: 1.4;
+    }
+    .meta-right strong { font-size: 11pt; color: {{ brand_ink_color }}; }
+    table.pak-hero { width: 100%; margin: 4px 0 12px 0; }
+    td.pak-hero-cap { width: 30px; padding: 0; border: none; line-height: 0; }
+    td.pak-hero-mid {
+      background-color: {{ brand_color }};
+      color: {{ brand_text_color }};
+      text-align: center;
+      vertical-align: middle;
+      font-size: 14pt;
+      font-weight: bold;
+      height: 44px;
+      padding: 0 10px;
+    }
+    table.pak-pill { margin: 8px 0 6px 0; -pdf-keep-with-next: true; }
+    td.pak-pill-cap { width: 22px; padding: 0; border: none; line-height: 0; }
+    td.pak-pill-mid {
+      background-color: {{ brand_color }};
+      color: {{ brand_text_color }};
+      font-size: 10pt;
+      font-weight: bold;
+      padding: 5px 10px;
+      vertical-align: middle;
+    }
+    .lead { margin: 0 0 10px 0; }
+    .pdf-section { margin-bottom: 10px; }
+    .section-body { padding-left: 2px; }
+    ul.block-list { margin: 0 0 6px 0; padding-left: 16px; }
+    ul.block-list li { margin-bottom: 3px; }
+    table.products { width: 100%; margin: 2px 0 6px 0; }
+    table.products th {
+      background-color: {{ brand_color }};
+      color: {{ brand_text_color }};
+      font-size: 8pt;
+      font-weight: bold;
+      padding: 4px 5px;
+      text-align: left;
+    }
+    table.products td {
+      font-size: 8pt;
+      padding: 3px 5px;
+      border-bottom: 0.6pt solid #d9ccec;
+      vertical-align: top;
+    }
+    td.col-ref { width: 42px; font-weight: bold; color: {{ brand_ink_color }}; }
+    td.col-dims { width: 86px; }
+    td.col-gap { width: 10px; border: none; background: none; }
+    table.cta { width: 100%; margin: 4px 0 8px 0; }
+    table.cta td {
+      width: 50%;
+      vertical-align: top;
+      padding: 8px 10px;
+      border: 1.2pt solid {{ paknomik_accent }};
+      background-color: #f7f2ff;
+    }
+    td.cta-right { padding-left: 12px; }
+    .cta-kicker {
+      color: {{ paknomik_accent }};
+      font-size: 7.5pt;
+      font-weight: bold;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      margin: 0 0 3px 0;
+    }
+    .cta-title {
+      color: {{ brand_ink_color }};
+      font-size: 11pt;
+      font-weight: bold;
+      margin: 0 0 4px 0;
+    }
+    .cta-text { margin: 0 0 6px 0; font-size: 9pt; }
+    a { color: {{ paknomik_accent }}; font-weight: bold; text-decoration: none; }
+    .close { margin: 8px 0 0 0; }
+    .sign { margin: 10px 0 0 0; font-weight: bold; color: {{ brand_ink_color }}; }
+  </style>
+</head>
+<body>
+{% include "user/pdf/_paknomik_page_chrome.html" %}
+
+  <table class="brand-row">
+    <tr>
+      <td class="brand-logo-cell">
+        {% if header_logo %}
+          <img src="{{ header_logo.uri }}" width="{{ header_logo.width }}" height="{{ header_logo.height }}" alt="Paknomik"/>
+        {% endif %}
+      </td>
+      <td class="meta-right">
+        <strong>Compte rendu</strong><br/>
+        {{ report_date }}<br/>
+        Confidentiel — {{ supplier_name }}
+      </td>
+    </tr>
+  </table>
+
+  {{ hero_html|safe }}
+
+  <p class="lead">
+    Bonjour,<br/><br/>
+    Votre boutique <strong>{{ supplier_name }}</strong> est en ligne sur Paknomik.
+    Voici ce que nous avons mis en place à partir de votre listing, et deux
+    outils à ouvrir dès maintenant pour continuer.
+  </p>
+
+  <div class="pdf-section">
+    {{ pill_html_done|safe }}
+    <div class="section-body">
+      <ul class="block-list">
+        <li>Boutique publique, avec votre logo et votre identité visuelle :
+          <a href="{{ boutique_url }}">{{ boutique_url }}</a></li>
+        <li><strong>11 références</strong> de boîtes plateau publiées (photos catalogue reprises de votre listing).</li>
+        <li class="pdf-li-last">Une <strong>photo d’usage</strong> ajoutée à chaque fiche (cosmétiques artisanaux,
+          baumes, savons, petites bougies parfumées) pour montrer le produit en situation.</li>
+      </ul>
+
+      <table class="products" cellpadding="0" cellspacing="0">
+        <tr>
+          <th>Réf.</th>
+          <th>Modèle</th>
+          <th>Dimensions</th>
+          <th class="col-gap">&nbsp;</th>
+          <th>Réf.</th>
+          <th>Modèle</th>
+          <th>Dimensions</th>
+        </tr>
+        {% for pair in product_pairs %}
+        <tr>
+          <td class="col-ref">{{ pair.left.code }}</td>
+          <td>{{ pair.left.label }}</td>
+          <td class="col-dims">{{ pair.left.dims }}</td>
+          <td class="col-gap">&nbsp;</td>
+          {% if pair.right %}
+          <td class="col-ref">{{ pair.right.code }}</td>
+          <td>{{ pair.right.label }}</td>
+          <td class="col-dims">{{ pair.right.dims }}</td>
+          {% else %}
+          <td></td><td></td><td></td>
+          {% endif %}
+        </tr>
+        {% endfor %}
+      </table>
+    </div>
+  </div>
+
+  <div class="pdf-section">
+    {{ pill_html_next|safe }}
+    <div class="section-body">
+      <p class="lead">Connectez-vous à votre espace fournisseur, puis ouvrez ces deux pages :</p>
+      <table class="cta" cellpadding="0" cellspacing="0">
+        <tr>
+          <td>
+            <p class="cta-kicker">Gestion / Guide</p>
+            <p class="cta-title">Consultez le Guide</p>
+            <p class="cta-text">
+              Comment ajouter un produit, des photos et des mots-clés ;
+              comment modifier le design de boutique, la carte produit et le
+              modèle de proposition.
+            </p>
+            <a href="{{ guide_url }}">paknomik.com/supplier/guide</a>
+          </td>
+          <td class="cta-right">
+            <p class="cta-kicker">Portefeuille</p>
+            <p class="cta-title">Stratégie Pragmadinar</p>
+            <p class="cta-text">
+              Répartissez vos Pragmadinar entre visibilité, promotion et
+              analytics, pour faire travailler votre portefeuille selon vos
+              priorités.
+            </p>
+            <a href="{{ strategy_url }}">paknomik.com/supplier/wallet/strategy</a>
+          </td>
+        </tr>
+      </table>
+    </div>
+  </div>
+
+  <p class="close">
+    Nous restons à votre disposition pour ajuster les fiches, les tarifs ou
+    le design. Merci de votre confiance.
+  </p>
+  <p class="sign">L’équipe Paknomik</p>
+</body>
+</html>

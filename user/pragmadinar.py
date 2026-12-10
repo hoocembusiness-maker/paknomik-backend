@@ -16,8 +16,6 @@ from rest_framework.exceptions import PermissionDenied, ValidationError
 
 from user.platform_config import pragmadinar_rate_dzd, pragmadinar_to_dzd
 
-QUOTE_PUBLIC_COOLDOWN_HOURS = 72
-PUBLIC_QUOTE_ENGAGED_CAP = 4
 
 # Listing: « Accéder aux clients ayant un intérêt pour la catégorie » — 1 / accès.
 # Used by the public-quote Opportunities unlock. Change the row in admin, not here.
@@ -1026,10 +1024,6 @@ def wallet_payload(supplier, category=None):
         "currency": "Pragmadinar",
         "wallets": category_payloads,
     }
-
-
-def opportunity_unlock_cost():
-    return get_service(OPPORTUNITY_SERVICE_CODE).cost_pragmadinar
 
 
 def seed_pragmadinar_catalog():

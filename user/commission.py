@@ -10,7 +10,7 @@ to, the buyer, and recording it never blocks the order.
 from __future__ import annotations
 
 import logging
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from django.db import transaction
 from django.db.models import Q
@@ -76,8 +76,8 @@ def reference_amount_for(order) -> tuple[Decimal | None, str]:
     if total not in (None, ""):
         try:
             return _money(total), currency
-        except Exception:
-            pass
+        except (InvalidOperation, TypeError, ValueError):
+            logger.exception("Invalid snapshot total for order %s", order.pk)
     unit_price = order.unit_price or Decimal("0")
     if unit_price > 0 and order.quantity:
         return _money(unit_price * order.quantity), currency

@@ -4,17 +4,22 @@ dashboard, RFQ, and most frontend features. Returns JSON.
 """
 
 import logging
+import secrets
 from datetime import date, datetime, timedelta
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ObjectDoesNotExist
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.mail import send_mail
-from django.db import transaction
+from django.db import DatabaseError, IntegrityError, transaction
 from django.db.models import Case, Count, IntegerField, Q, Value, When
 from django.http import HttpResponse
 from django.shortcuts import redirect
 from django.utils import timezone
 from django.views import View
 from rest_framework import status
+from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.renderers import JSONRenderer
@@ -24,6 +29,13 @@ from rest_framework_simplejwt.tokens import RefreshToken
 import json
 from urllib.parse import quote
 
+from user.api.throttles import (
+    GuestOrderIpThrottle,
+    GuestOrderPhoneThrottle,
+    LoginThrottle,
+    RegisterThrottle,
+)
+from user.email_verification import NOT_VERIFIED_MESSAGE, send_verification_email
 from user.category_tree import (
     count_selectable_subcategories,
     selectable_subcategories,
@@ -103,6 +115,18 @@ from user.scoring import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Failures a best-effort side effect (CRM sync, dual-write) may raise.
+SIDE_EFFECT_ERRORS = (
+    AttributeError,
+    DatabaseError,
+    DjangoValidationError,
+    DRFValidationError,
+    KeyError,
+    ObjectDoesNotExist,
+    TypeError,
+    ValueError,
+)
 from user.models import (
     AppNotification,
     Category,
@@ -197,6 +221,8 @@ def _buyer_display_name(user):
 
 
 class PlatformStatsView(APIView):
+    permission_classes = [AllowAny]
+
     def get(self, request):
         supplier_count = Supplier.objects.filter(is_active=True, is_ghost=False).count()
         product_count = Product.objects.filter(
@@ -220,6 +246,8 @@ class PlatformStatsView(APIView):
 
 
 class CategoryListView(APIView):
+    permission_classes = [AllowAny]
+
     def get(self, request):
         from user.taxonomy_v3 import ACTIVE_FAMILY_SLUGS, ACTIVE_TYPE_SLUGS
 
@@ -257,6 +285,8 @@ class CategoryListView(APIView):
 
 
 class SubCategoryListView(APIView):
+    permission_classes = [AllowAny]
+
     def get(self, request):
         parent = request.query_params.get("parent")
         parent_category = None
@@ -295,6 +325,8 @@ class SubCategoryListView(APIView):
 
 
 class SupplierListView(APIView):
+    permission_classes = [AllowAny]
+
     def get(self, request):
         qs = annotate_delivery_reviews(
             Supplier.objects.filter(is_active=True, is_ghost=False)
@@ -372,6 +404,8 @@ class SupplierListView(APIView):
 
 
 class SupplierDetailView(APIView):
+    permission_classes = [AllowAny]
+
     def get(self, request, pk):
         try:
             supplier = (
@@ -416,6 +450,8 @@ class SupplierReviewsView(APIView):
     account can still read its own history.
     """
 
+    permission_classes = [AllowAny]
+
     def get(self, request, pk):
         supplier = (
             Supplier.objects.filter(pk=pk, is_active=True, is_ghost=False)
@@ -447,6 +483,8 @@ class SupplierReviewsView(APIView):
 
 
 class ProductListView(APIView):
+    permission_classes = [AllowAny]
+
     def get(self, request):
         qs = annotate_delivery_reviews(
             Product.objects.filter(
@@ -547,6 +585,8 @@ class ProductListView(APIView):
 
 
 class ProductDetailView(APIView):
+    permission_classes = [AllowAny]
+
     def get(self, request, pk):
         try:
             product = (
@@ -709,6 +749,8 @@ def _build_product_compare_payload(products, request):
 
 
 class ProductCompareView(APIView):
+    permission_classes = [AllowAny]
+
     def get(self, request):
         ids_param = (request.query_params.get("ids") or "").strip()
         if not ids_param:
@@ -788,6 +830,8 @@ class ProductCompareView(APIView):
 class ProductCompareCandidatesView(APIView):
     """Similar products in the same subcategory for the compare picker."""
 
+    permission_classes = [AllowAny]
+
     def get(self, request):
         anchor_param = request.query_params.get("anchor_id")
         if not anchor_param or not str(anchor_param).isdigit():
@@ -864,6 +908,7 @@ class ProductCompareCandidatesView(APIView):
 
 class OrderCreateView(APIView):
     permission_classes = [AllowAny]
+    throttle_classes = [GuestOrderIpThrottle, GuestOrderPhoneThrottle]
 
     def post(self, request):
         serializer = OrderCreateSerializer(
@@ -877,11 +922,19 @@ class OrderCreateView(APIView):
         product = data["product"]
         quantity = data["quantity"]
         variant = data.get("variant")
-        unit_price = product.fixed_unit_price if product.fixed_unit_price is not None else 0
+        unit_price = product.fixed_unit_price
         if variant is not None and variant.price_from is not None:
             unit_price = variant.price_from
         buyer = request.user if request.user.is_authenticated else None
         is_export = data["trade_scope"] == TradeScope.EXPORT
+        if unit_price is None:
+            if not is_export:
+                return Response(
+                    {"error": "Aucun prix n'est disponible pour ce produit."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            # Export requests: the supplier agrees the price with the buyer.
+            unit_price = 0
 
         order_kwargs = {
             "buyer": buyer,
@@ -954,7 +1007,7 @@ class OrderCreateView(APIView):
             )
         try:
             crm_service.sync_from_order(order)
-        except Exception:
+        except SIDE_EFFECT_ERRORS:
             logger.exception("CRM sync failed for order %s", order.pk)
 
         if buyer:
@@ -975,6 +1028,8 @@ class OrderCreateView(APIView):
 
 
 class SearchSuggestionsView(APIView):
+    permission_classes = [AllowAny]
+
     def get(self, request):
         query = request.query_params.get("q", "")
         return Response(build_search_suggestions(query))
@@ -996,37 +1051,10 @@ class SearchVocabularyView(APIView):
         return Response(build_vocabulary_descriptor(include_entries=not summary))
 
 
-class LoginView_email(APIView):
-    def post(self, request):
-        email = request.data.get("email", "").strip().lower()
-        password = request.data.get("password", "")
-
-        if not email or not password:
-            return Response(
-                {"error": "Email and password are required"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        try:
-            user = User.objects.get(email=email)
-        except User.DoesNotExist:
-            return Response(
-                {"error": "Invalid email or password"},
-                status=status.HTTP_401_UNAUTHORIZED,
-            )
-
-        if not user.check_password(password):
-            return Response(
-                {"error": "Invalid email or password"},
-                status=status.HTTP_401_UNAUTHORIZED,
-            )
-
-        handle_auth_login(user, method="email")
-        return Response(_auth_payload(user))
-
 class LoginView(APIView):
     authentication_classes = []
     permission_classes = [AllowAny]
+    throttle_classes = [LoginThrottle]
 
     def post(self, request):
         login = (
@@ -1060,6 +1088,12 @@ class LoginView(APIView):
                 status=status.HTTP_401_UNAUTHORIZED,
             )
 
+        if not user.email_verified:
+            return Response(
+                {"error": NOT_VERIFIED_MESSAGE, "code": "email_not_verified"},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         handle_auth_login(user, method="email")
         return Response(_auth_payload(user))
 
@@ -1075,6 +1109,38 @@ class LogoutView(APIView):
 class RegisterView(APIView):
     authentication_classes = []
     permission_classes = [AllowAny]
+    throttle_classes = [RegisterThrottle]
+
+    def _pending_response(self):
+        return Response(
+            {
+                "success": True,
+                "verificationRequired": True,
+                "message": (
+                    "Si cette adresse peut être utilisée, un e-mail de vérification "
+                    "vient d'être envoyé. Confirmez-le pour vous connecter."
+                ),
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+    def _create_user(self, email, password, name, company):
+        base_username = email.split("@")[0][:30]
+        for attempt in range(5):
+            username = email if attempt == 0 else f"{base_username}_{secrets.token_hex(3)}"
+            try:
+                with transaction.atomic():
+                    return User.objects.create_user(
+                        username=username,
+                        email=email,
+                        password=password,
+                        first_name=name,
+                        company_name=company or None,
+                    )
+            except IntegrityError:
+                if User.objects.filter(email__iexact=email).exists():
+                    raise
+        raise IntegrityError("username_exhausted")
 
     def post(self, request):
         email = (
@@ -1091,52 +1157,37 @@ class RegisterView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        if User.objects.filter(email=email).exists():
+        try:
+            validate_password(password, User(email=email, first_name=name, username=email))
+        except DjangoValidationError as exc:
             return Response(
-                {"error": "An account with this email already exists"},
-                status=status.HTTP_400_BAD_REQUEST,
+                {"error": " ".join(exc.messages)}, status=status.HTTP_400_BAD_REQUEST
             )
 
-        username = email
-        base_username = email.split("@")[0]
-        if User.objects.filter(username=username).exists():
-            username = f"{base_username}_{User.objects.count()}"
+        existing = User.objects.filter(email__iexact=email).first()
+        if existing is not None:
+            if not existing.email_verified:
+                send_verification_email(existing)
+            return self._pending_response()
 
-        user = User.objects.create_user(
-            username=username,
-            email=email,
-            password=password,
-            first_name=name,
-            company_name=company or None,
-        )
+        try:
+            with transaction.atomic():
+                user = self._create_user(email, password, name, company)
+                if is_supplier:
+                    if Supplier.objects.filter(email__iexact=email).exists():
+                        user.supplier_claim_pending = True
+                        user.save(update_fields=["supplier_claim_pending"])
+                    else:
+                        user.supplier = Supplier.objects.create(
+                            email=email, company_name=company or name
+                        )
+                        user.save(update_fields=["supplier"])
+        except IntegrityError:
+            return self._pending_response()
 
-        if is_supplier:
-            supplier, supplier_created = Supplier.objects.get_or_create(
-                email=email,
-                defaults={"company_name": company or name},
-            )
-            user.supplier = supplier
-            user.save(update_fields=["supplier"])
-            if supplier_created:
-                handle_supplier_created(supplier, actor_user=user)
-            else:
-                ensure_supplier_score(supplier.id)
-                award_profile_bonuses_for_supplier(supplier, actor_user=user)
-        else:
-            log_buyer_event(
-                user,
-                Event.EventType.BUYER_REGISTER,
-                {
-                    "method": "email",
-                    "company_name": company or "",
-                },
-            )
-            from buyer_space.wallet import grant_company_registration
-
-            grant_company_registration(user)
-
-        handle_auth_login(user, method="email")
-        return Response(_auth_payload(user), status=status.HTTP_201_CREATED)
+        if not send_verification_email(user):
+            logger.warning("Verification email not sent for user %s", user.pk)
+        return self._pending_response()
 
 
 def _read_oauth_redirect(request, default="/"):
@@ -1153,6 +1204,13 @@ def _clear_oauth_cookies(response: HttpResponse) -> HttpResponse:
     response.delete_cookie("paknomik_oauth")
     response.delete_cookie("paknomik_oauth_redirect")
     return response
+
+
+def _trust_google_email(user):
+    """Google already verified this address: no extra email round-trip."""
+    if not user.email_verified:
+        User.objects.filter(pk=user.pk).update(email_verified=True)
+        user.email_verified = True
 
 
 def _finalize_google_sociallogin(request, sociallogin):
@@ -1207,6 +1265,7 @@ class GoogleTokenAuthView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        _trust_google_email(user)
         handle_auth_login(user, method="google")
         return Response(_auth_payload(user))
 
@@ -1265,6 +1324,7 @@ class GoogleAuthCallbackView(View):
             )
             return _clear_oauth_cookies(response)
 
+        _trust_google_email(request.user)
         handle_auth_login(request.user, method="google")
         payload = _auth_payload(request.user)
         response = redirect(
@@ -1278,6 +1338,8 @@ class GoogleAuthCallbackView(View):
 
 
 class RfqView(APIView):
+    permission_classes = [AllowAny]
+
     def post(self, request):
         supplier_id = request.data.get("supplierId")
         product_id = request.data.get("productId")
@@ -1388,12 +1450,12 @@ class RfqView(APIView):
                 )
                 if demand is not None:
                     save_photos(QuoteDemandPhoto, "demand", demand, photos)
-            except Exception:
+            except SIDE_EFFECT_ERRORS:
                 logger.exception("Private demand dual-write failed for RFQ %s", rfq.pk)
 
         try:
             crm_service.sync_from_rfq(rfq)
-        except Exception:
+        except SIDE_EFFECT_ERRORS:
             logger.exception("CRM sync failed for RFQ %s", rfq.pk)
 
         handle_rfq_created(supplier.id, rfq.id, buyer=buyer)
@@ -1410,6 +1472,8 @@ class RfqView(APIView):
 
 
 class NewsletterView(APIView):
+    permission_classes = [AllowAny]
+
     def post(self, request):
         email = request.data.get("email", "").strip().lower()
         if not email:
@@ -1559,6 +1623,8 @@ def _attribute_category_for_validation(category, subcategory):
 
 
 class CategoryAttributesView(APIView):
+    permission_classes = [AllowAny]
+
     def get(self, request):
         category_id = request.query_params.get("category")
         subcategory_id = request.query_params.get("subcategory")
@@ -1862,6 +1928,8 @@ def _supplier_product_form_context(request):
 
 
 class SearchTagListView(APIView):
+    permission_classes = [AllowAny]
+
     def get(self, request):
         q = (request.query_params.get("q") or "").strip()
         try:
@@ -2280,7 +2348,7 @@ class SupplierRfqRespondView(APIView):
                 note=f"Proposition devis #{response_obj.id} envoyée.",
                 estimated_value=response_obj.proposed_price,
             )
-        except Exception:
+        except SIDE_EFFECT_ERRORS:
             logger.exception("CRM stage update failed for RFQ %s", rfq.pk)
 
         return Response(
@@ -2358,7 +2426,7 @@ class SupplierOrderRespondView(APIView):
                 note=f"Proposition commande #{response_obj.id} envoyée.",
                 estimated_value=response_obj.proposed_price,
             )
-        except Exception:
+        except SIDE_EFFECT_ERRORS:
             logger.exception("CRM stage update failed for order %s", order.pk)
 
         return Response(
@@ -2397,7 +2465,7 @@ class SupplierOrderOutcomeView(APIView):
                     outcome=settled,
                     actor=request.user,
                 )
-            except Exception:
+            except SIDE_EFFECT_ERRORS:
                 logger.exception(
                     "CRM heal failed for settled order %s", order.pk
                 )
@@ -2437,7 +2505,7 @@ class SupplierOrderOutcomeView(APIView):
                 outcome=outcome,
                 actor=request.user,
             )
-        except Exception:
+        except SIDE_EFFECT_ERRORS:
             logger.exception("CRM sync failed for order outcome %s", order.pk)
 
         return Response(
@@ -2516,7 +2584,7 @@ class SupplierOrderStatusView(APIView):
 
         try:
             crm_service.sync_order_execution(order, actor=request.user, note=note)
-        except Exception:
+        except SIDE_EFFECT_ERRORS:
             logger.exception("CRM sync failed for order status %s", order.pk)
 
         if order.buyer_id:
@@ -2680,7 +2748,7 @@ class SupplierOrderReopenView(APIView):
 
         try:
             crm_service.sync_order_execution(order, actor=request.user)
-        except Exception:
+        except SIDE_EFFECT_ERRORS:
             logger.exception("CRM sync failed for reopened order %s", order.pk)
 
         if order.buyer_id:
@@ -3004,7 +3072,7 @@ class QuoteResponseConfirmOrderView(APIView):
 
         try:
             crm_service.sync_from_order(order)
-        except Exception:
+        except SIDE_EFFECT_ERRORS:
             logger.exception("CRM sync failed for RFQ-born order %s", order.pk)
 
         log_buyer_event(
@@ -4018,7 +4086,7 @@ class BuyerOrderDetailView(APIView):
                     crm_service.sync_order_execution(
                         order, note="Commande annulée par l'acheteur."
                     )
-                except Exception:
+                except SIDE_EFFECT_ERRORS:
                     logger.exception("CRM sync failed for buyer-cancelled order %s", order.pk)
                 _notify_supplier_order_cancelled(order)
 
@@ -4385,7 +4453,7 @@ class BuyerFavoritesView(APIView):
             )
             try:
                 crm_service.sync_from_favorite(supplier, request.user)
-            except Exception:
+            except SIDE_EFFECT_ERRORS:
                 logger.exception(
                     "CRM favorite sync failed supplier=%s buyer=%s",
                     supplier.pk,
@@ -4481,7 +4549,7 @@ class BuyerProductFavoritesView(APIView):
                     request.user,
                     product=product,
                 )
-            except Exception:
+            except SIDE_EFFECT_ERRORS:
                 logger.exception(
                     "CRM favorite sync failed supplier=%s buyer=%s product=%s",
                     product.supplier_id,

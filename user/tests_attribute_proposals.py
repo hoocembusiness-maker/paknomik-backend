@@ -194,3 +194,46 @@ class SupplierAttributeProposalTests(TestCase):
         self.assertTrue(
             CategoryAttribute.objects.filter(category=self.subcategory, attribute=proposal).exists()
         )
+
+    def test_admin_can_merge_a_proposal_into_an_existing_catalog_attribute(self):
+        product = self._save(
+            self.supplier,
+            [{"name": "Épaisseur custom", "attributeType": "number", "value": "0.35"}],
+        )
+        private = TechnicalAttribute.objects.get(name_fr="Épaisseur custom")
+        self.assertTrue(
+            ProductAttributeValue.objects.filter(
+                product=product, attribute=private, num_value=0.35
+            ).exists()
+        )
+
+        rbac.seed_roles()
+        staff = User.objects.create_user(
+            username="merge-ops",
+            email="merge-admin@example.com",
+            password="x-pass-123",
+            is_staff=True,
+        )
+        rbac.grant_role(staff, rbac.ADMIN_OPERATIONS)
+        client = APIClient()
+        client.force_authenticate(staff)
+        merged = client.post(
+            f"/api/admin/technical-attribute-proposals/{private.id}/",
+            {
+                "action": "merge",
+                "targetAttributeId": self.thickness.id,
+            },
+            format="json",
+        )
+        self.assertEqual(merged.status_code, 200, merged.content)
+        private.proposal.refresh_from_db()
+        self.assertEqual(private.proposal.status, TechnicalAttributeProposal.MERGED)
+        self.assertEqual(private.proposal.merged_into_id, self.thickness.id)
+        self.assertFalse(
+            ProductAttributeValue.objects.filter(product=product, attribute=private).exists()
+        )
+        self.assertTrue(
+            ProductAttributeValue.objects.filter(
+                product=product, attribute=self.thickness, num_value=0.35
+            ).exists()
+        )

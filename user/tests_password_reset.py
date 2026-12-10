@@ -35,6 +35,7 @@ class PasswordResetApiTests(TestCase):
             username="reset.user",
             email="reset.user@example.com",
             password=self.password,
+            email_verified=True,
         )
 
     def _request(self, email):

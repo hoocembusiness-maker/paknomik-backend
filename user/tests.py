@@ -1,7 +1,19 @@
+from django.core.cache import cache
+from django.db import IntegrityError, transaction
 from django.test import TestCase
 from django.urls import reverse
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.settings import api_settings
+from rest_framework.test import APIClient
+
+from .api import availability_views
+from .api import views as api_views
+from .commission import reference_amount_for
+from .email_verification import approve_supplier_claim, make_token
 
 from .models import (
+    Order,
+    PragmadinarRechargeRequest,
     Category,
     CategoryAttribute,
     Product,
@@ -425,3 +437,91 @@ class SupplierSelfViewAnalyticsTests(TestCase):
         )
         self.assertEqual(counts["profile_total"], 1)
         self.assertEqual(counts["product_total"], 0)
+
+
+class SecurityHardeningTests(TestCase):
+    PASSWORD = "Tr0ub4dor-Zebra-91"
+
+    def setUp(self):
+        cache.clear()
+
+    def _register(self, **extra):
+        data = {"email": "new@example.com", "password": self.PASSWORD, "name": "New"}
+        data.update(extra)
+        return self.client.post("/api/auth/register/", data, content_type="application/json")
+
+    def test_01_existing_supplier_is_not_claimed_by_email(self):
+        Supplier.objects.create(company_name="Real", email="real@example.com")
+        self.assertEqual(self._register(email="real@example.com", isSupplier=True).status_code, 201)
+        user = User.objects.get(email="real@example.com")
+        self.assertIsNone(user.supplier_id)
+        self.assertTrue(user.supplier_claim_pending)
+        self.assertFalse(user.email_verified)
+        self.assertFalse(approve_supplier_claim(user))
+        response = self.client.get(f"/api/auth/verify-email/{make_token(user)}/")
+        self.assertEqual(response.status_code, 200)
+        user.refresh_from_db()
+        self.assertIsNone(user.supplier_id)
+        self.assertTrue(approve_supplier_claim(user))
+
+    def test_02_weak_password_rejected_and_no_enumeration(self):
+        self.assertEqual(self._register(password="123").status_code, 400)
+        first = self._register()
+        second = self._register()
+        self.assertEqual((first.status_code, first.json()), (second.status_code, second.json()))
+        self.assertEqual(User.objects.filter(email="new@example.com").count(), 1)
+
+    def test_03_login_is_throttled(self):
+        body = {"login": "nobody", "password": "x"}
+        codes = [
+            self.client.post("/api/auth/login/", body, content_type="application/json").status_code
+            for _ in range(6)
+        ]
+        self.assertEqual(codes[-1], 429)
+
+    def test_04_default_permission_is_authenticated(self):
+        self.assertEqual(
+            api_settings.DEFAULT_PERMISSION_CLASSES, [IsAuthenticated]
+        )
+        self.assertEqual(self.client.get("/api/stats/").status_code, 200)
+
+    def test_05_login_view_email_removed(self):
+        self.assertFalse(hasattr(api_views, "LoginView_email"))
+
+    def test_06_public_rfq_replaced_by_pakmedia(self):
+        user = User.objects.create_user(
+            username="b", email="b@example.com", password=self.PASSWORD, email_verified=True
+        )
+        client = APIClient()
+        client.force_authenticate(user)
+        self.assertEqual(client.get("/api/supplier/opportunities/").status_code, 404)
+        created = client.post("/api/pakmedia/posts/", {"title": "T", "body": "B"})
+        self.assertEqual(created.status_code, 201)
+        self.assertEqual(client.get("/api/pakmedia/feed/").status_code, 200)
+
+    def test_07_order_without_price_is_rejected(self):
+        category = Category.objects.create(name_en="C")
+        supplier = Supplier.objects.create(company_name="S", email="s@example.com")
+        product = Product.objects.create(supplier=supplier, category=category, name="P")
+        response = self.client.post(
+            "/api/orders/",
+            {"productId": product.pk, "quantity": 1, "guestName": "G", "guestPhone": "0550000000",
+             "phoneCountryCode": "+213", "wilaya": "Alger"},
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("prix", response.json().get("error", ""))
+
+    def test_08_only_one_pending_recharge(self):
+        supplier = Supplier.objects.create(company_name="S", email="s@example.com")
+        PragmadinarRechargeRequest.objects.create(supplier=supplier, amount=10)
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            PragmadinarRechargeRequest.objects.create(supplier=supplier, amount=10)
+
+    def test_09_invalid_snapshot_total_is_logged(self):
+        order = Order(commercial_snapshot={"totals": {"totalAmount": "abc"}}, quantity=0)
+        with self.assertLogs("user.commission", level="ERROR"):
+            reference_amount_for(order)
+
+    def test_10_availability_docstring(self):
+        self.assertIn("public availability", availability_views.__doc__)

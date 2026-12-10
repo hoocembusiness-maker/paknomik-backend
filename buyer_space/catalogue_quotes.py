@@ -122,7 +122,6 @@ def quick_quotes_for_lines(
     from user.api.quote_demand_views import (
         _log_quote_created,
         _notify_selected_suppliers,
-        _public_cooldown_payload,
     )
 
     if not lines:
@@ -133,7 +132,6 @@ def quick_quotes_for_lines(
     created_ids: list[int] = []
     reused_ids: list[int] = []
     skipped: list[dict] = []
-    public_blocked = None
 
     for line in lines:
         existing = (
@@ -184,53 +182,16 @@ def quick_quotes_for_lines(
             created_ids.append(demand.id)
             continue
 
-        if public_blocked is not None:
-            skipped.append(
-                {
-                    "lineId": line.id,
-                    "label": line.definition.label,
-                    "code": "public_cooldown",
-                    "error": public_blocked["error"],
-                }
-            )
-            continue
-
-        cooldown = _public_cooldown_payload(buyer)
-        if cooldown is not None:
-            public_blocked = cooldown
-            skipped.append(
-                {
-                    "lineId": line.id,
-                    "label": line.definition.label,
-                    "code": "public_cooldown",
-                    "error": cooldown["error"],
-                }
-            )
-            continue
-
-        demand = QuoteDemand.objects.create(
-            buyer=buyer,
-            kind=QuoteDemand.Kind.PUBLIC,
-            category=parent,
-            subcategory=subcategory,
-            quantity=quantity,
-            description=_description(line),
-            wilaya=(buyer.wilaya or "").strip(),
-            catalogue_line=line,
-            **initial_market_fields(kind=QuoteDemand.Kind.PUBLIC, has_selections=False),
+        skipped.append(
+            {
+                "lineId": line.id,
+                "label": line.definition.label,
+                "code": "no_supplier",
+                "error": "Aucun fournisseur disponible : posez votre question sur Pakmedia.",
+            }
         )
-        _log_quote_created(demand, [])
-        created_ids.append(demand.id)
-        # Une seule publique par clic (cooldown) : les suivantes sans fournisseur sont reportées.
-        public_blocked = {
-            "error": "Une demande publique a déjà été créée pour ce clic. "
-            "Les autres composants sans fournisseur pourront être publiés plus tard.",
-            "code": "public_limit_per_click",
-        }
 
     if not created_ids and not reused_ids:
-        if public_blocked and public_blocked.get("code") == "public_cooldown":
-            raise QuickQuoteError(public_blocked["error"], "public_cooldown")
         if skipped and all(item["code"] == "category_unmapped" for item in skipped):
             raise QuickQuoteError(
                 "Aucun composant n'est encore relié au marché pour un devis.",

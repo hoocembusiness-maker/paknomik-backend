@@ -103,6 +103,7 @@ INSTALLED_APPS = [
      'allauth.socialaccount.providers.openid_connect',
      'user',
     'buyer_space.apps.BuyerSpaceConfig',
+    'pakmedia.apps.PakmediaConfig',
 
 ]
 
@@ -167,6 +168,12 @@ DEFAULT_FROM_EMAIL = os.getenv(
 )
 # Django password-reset tokens (seconds). Default 30 minutes.
 PASSWORD_RESET_TIMEOUT = int(os.getenv('PASSWORD_RESET_TIMEOUT', '1800') or 1800)
+# A feed banner card is inserted after every N post cards.
+PAKMEDIA_BANNER_EVERY = max(1, int(os.getenv('PAKMEDIA_BANNER_EVERY', '5') or 5))
+# Signed email-verification links (seconds). Default 24 hours.
+EMAIL_VERIFICATION_TIMEOUT = int(os.getenv('EMAIL_VERIFICATION_TIMEOUT', '86400') or 86400)
+# Maximum amount (Pragmadinar) a supplier may request in one wallet recharge.
+WALLET_RECHARGE_MAX_AMOUNT = int(os.getenv('WALLET_RECHARGE_MAX_AMOUNT', '100000') or 100000)
 PASSWORD_RESET_EMAIL_COOLDOWN = int(
     os.getenv('PASSWORD_RESET_EMAIL_COOLDOWN', '120') or 120,
 )
@@ -236,12 +243,21 @@ REST_FRAMEWORK = {
         'rest_framework_simplejwt.authentication.JWTAuthentication',
     ),
     'DEFAULT_PERMISSION_CLASSES': (
-        'rest_framework.permissions.AllowAny',
+        'rest_framework.permissions.IsAuthenticated',
     ),
     'DEFAULT_RENDERER_CLASSES': (
         'rest_framework.renderers.JSONRenderer',
     ),
     'DEFAULT_THROTTLE_RATES': {
+        'login': os.getenv('LOGIN_THROTTLE', '5/min'),
+        'register': os.getenv('REGISTER_THROTTLE', '3/min'),
+        'guest_order_ip': os.getenv('GUEST_ORDER_IP_THROTTLE', '5/hour'),
+        'guest_order_phone': os.getenv('GUEST_ORDER_PHONE_THROTTLE', '5/hour'),
+        'resend_verification': os.getenv('RESEND_VERIFICATION_THROTTLE', '3/hour'),
+        'availability': os.getenv('AVAILABILITY_THROTTLE', '60/min'),
+        'pakmedia_feed': os.getenv('PAKMEDIA_FEED_THROTTLE', '60/min'),
+        'pakmedia_post': os.getenv('PAKMEDIA_POST_THROTTLE', '5/day'),
+        'pakmedia_reply': os.getenv('PAKMEDIA_REPLY_THROTTLE', '30/hour'),
         'password_reset': os.getenv('PASSWORD_RESET_THROTTLE', '5/hour'),
         'password_reset_validate': os.getenv(
             'PASSWORD_RESET_VALIDATE_THROTTLE', '30/hour'

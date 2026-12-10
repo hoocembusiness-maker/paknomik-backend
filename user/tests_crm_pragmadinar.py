@@ -1305,63 +1305,6 @@ class PakDatingConsentTests(TestCase):
         self.assertEqual(response.data["code"], "insufficient_pragmadinars")
 
 
-class PublicUnlockGateTests(TestCase):
-    def setUp(self):
-        entitlements.seed_entitlements()
-        from user.pragmadinar import seed_pragmadinar_catalog
-        from user.platform_config import seed_settings
-
-        seed_pragmadinar_catalog()
-        seed_settings()
-        self.supplier = make_supplier("Unlock Co")
-        self.user = make_supplier_user(self.supplier, email="unlock@example.com")
-        self.client = APIClient()
-        self.client.force_authenticate(self.user)
-        credit_wallet(self.supplier, 50)
-
-    def _public_demand(self, name):
-        from django.utils import timezone
-
-        from user.models import Category, QuoteDemand
-
-        category = Category.objects.create(name_en=name, level=1)
-        demand = QuoteDemand.objects.create(
-            buyer=make_buyer(name.lower()),
-            kind="public",
-            category=category,
-            subcategory=category,
-            quantity=10,
-            description="Test",
-            visible_on_market=True,
-            market_published_at=timezone.now(),
-        )
-        return category, demand
-
-    def test_public_participation_is_free_for_eligible_supplier(self):
-        from user.models import PragmadinarLedger, QuoteDemandEngagement
-
-        category, demand = self._public_demand("Boxes")
-        self.supplier.interested_categories.add(category)
-        ledger_count = PragmadinarLedger.objects.count()
-        response = self.client.post(
-            reverse("api_supplier_opportunity_unlock", args=[demand.pk])
-        )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(get_or_create_wallet(self.supplier).balance, Decimal("50"))
-        self.assertEqual(PragmadinarLedger.objects.count(), ledger_count)
-        engagement = QuoteDemandEngagement.objects.get(demand=demand, supplier=self.supplier)
-        self.assertEqual(engagement.source, QuoteDemandEngagement.Source.PUBLIC_JOINED)
-        self.assertEqual(engagement.paid_amount, 0)
-
-    def test_public_participation_requires_matching_category(self):
-        _category, demand = self._public_demand("Tubes")
-        response = self.client.post(
-            reverse("api_supplier_opportunity_unlock", args=[demand.pk])
-        )
-        self.assertEqual(response.status_code, 403)
-        self.assertEqual(response.data["code"], "category_mismatch")
-
-
 class QuoteMarketWorkflowTests(TestCase):
     def setUp(self):
         entitlements.seed_entitlements()
@@ -1380,67 +1323,6 @@ class QuoteMarketWorkflowTests(TestCase):
         self.supplier_client.force_authenticate(
             make_supplier_user(self.supplier, email="market@example.com")
         )
-
-    def test_public_with_selection_hidden_from_opportunities(self):
-        demand = QuoteDemand.objects.create(
-            buyer=self.buyer,
-            kind="public",
-            category=self.category,
-            subcategory=self.category,
-            quantity=5,
-            description="Ciblée",
-            visible_on_market=False,
-            market_removed_reason="selected_supplier",
-        )
-        QuoteDemandSelection.objects.create(demand=demand, supplier=self.supplier)
-        response = self.supplier_client.get(reverse("api_supplier_opportunities"))
-        self.assertEqual(response.status_code, 200)
-        ids = [row["id"] for row in response.data["results"]]
-        self.assertNotIn(demand.id, ids)
-
-    def test_open_public_expires_to_admin_queue(self):
-        from datetime import timedelta
-
-        from django.utils import timezone
-
-        demand = QuoteDemand.objects.create(
-            buyer=self.buyer,
-            kind="public",
-            category=self.category,
-            subcategory=self.category,
-            quantity=5,
-            description="Ancienne",
-            visible_on_market=True,
-            market_published_at=timezone.now() - timedelta(days=8),
-        )
-        self.supplier_client.get(reverse("api_supplier_opportunities"))
-        demand.refresh_from_db()
-        self.assertFalse(demand.visible_on_market)
-        self.assertTrue(demand.admin_queue)
-        self.assertEqual(demand.market_removed_reason, "age_limit")
-
-    def test_buyer_can_relaunch_off_market_demand(self):
-        demand = QuoteDemand.objects.create(
-            buyer=self.buyer,
-            kind="public",
-            category=self.category,
-            subcategory=self.category,
-            quantity=5,
-            description="Relance",
-            visible_on_market=False,
-            admin_queue=True,
-            market_removed_reason="age_limit",
-        )
-        response = self.buyer_client.post(
-            reverse("api_quote_demand_relaunch", args=[demand.pk])
-        )
-        self.assertEqual(response.status_code, 200)
-        demand.refresh_from_db()
-        self.assertTrue(demand.visible_on_market)
-        self.assertFalse(demand.admin_queue)
-        opp = self.supplier_client.get(reverse("api_supplier_opportunities"))
-        ids = [row["id"] for row in opp.data["results"]]
-        self.assertIn(demand.id, ids)
 
     def test_buyer_converts_won_proposal_to_order(self):
         from decimal import Decimal

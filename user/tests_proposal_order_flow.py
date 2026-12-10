@@ -230,47 +230,6 @@ class ProposalOrderFlowTests(TestCase):
         self.assertEqual(cancel.data["code"], "order_not_cancellable")
         self._assert_no_pragmadinar_movement()
 
-    def test_genereux_supplier_answers_public_demand_for_free(self):
-        demand = QuoteDemand.objects.create(
-            buyer=self.buyer,
-            kind="public",
-            category=self.category,
-            subcategory=self.category,
-            quantity=100,
-            description="Demande publique",
-            visible_on_market=True,
-            market_published_at=timezone.now(),
-        )
-        opportunities = self.supplier_client.get(reverse("api_supplier_opportunities"))
-        self.assertEqual(opportunities.data["opportunityCostPragmadinar"], "0")
-        row = next(r for r in opportunities.data["results"] if r["id"] == demand.pk)
-        self.assertTrue(row["canRespondOpportunity"])
-
-        response = self._respond(demand)
-        self.assertEqual(response.status_code, 201, response.data)
-        self.assertEqual(demand.engagements.get().source, "public_joined")
-        self._assert_no_pragmadinar_movement()
-
-    def test_refusing_one_public_proposal_keeps_demand_open(self):
-        demand = QuoteDemand.objects.create(
-            buyer=self.buyer,
-            kind="public",
-            category=self.category,
-            subcategory=self.category,
-            quantity=100,
-            description="Demande publique",
-            visible_on_market=True,
-            market_published_at=timezone.now(),
-        )
-        self._respond(demand)
-        proposal = QuoteProposal.objects.get(demand=demand)
-        refused = self._decide(demand, proposal.pk, "refuse", comment="Prix trop élevé")
-        self.assertEqual(refused.status_code, 200)
-        proposal.refresh_from_db()
-        demand.refresh_from_db()
-        self.assertEqual(proposal.status, QuoteProposal.Status.LOST)
-        self.assertEqual(demand.status, QuoteDemand.Status.OPEN)
-
     def test_drafts_are_hidden_from_buyer(self):
         demand = self._private_demand()
         draft = self._respond(demand, {**PROPOSAL_PAYLOAD, "saveAsDraft": True})

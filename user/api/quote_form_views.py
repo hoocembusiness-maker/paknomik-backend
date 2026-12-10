@@ -28,6 +28,8 @@ def _active_supplier(supplier_id):
 class BuyerQuoteFormView(APIView):
     """Resolved technical form for one supplier and one packaging type."""
 
+    permission_classes = [IsAuthenticated]
+
     def get(self, request):
         supplier_id = request.query_params.get("supplierId")
         category_id = request.query_params.get("categoryId")
