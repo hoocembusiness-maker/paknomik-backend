@@ -45,6 +45,10 @@ COMMISSIONS_READ = "commissions.read"
 COMMISSIONS_MANAGE = "commissions.manage"
 PILOTAGE_ACCESS = "pilotage.access"
 PILOTAGE_MANAGE = "pilotage.manage"
+COMMUNICATIONS_READ = "communications.read"
+COMMUNICATIONS_READ_PRIVATE = "communications.read_private"
+COMMUNICATIONS_REPLY = "communications.reply"
+COMMUNICATIONS_MANAGE = "communications.manage"
 
 ALL_PERMISSIONS = [
     USERS_READ,
@@ -79,6 +83,10 @@ ALL_PERMISSIONS = [
     COMMISSIONS_MANAGE,
     PILOTAGE_ACCESS,
     PILOTAGE_MANAGE,
+    COMMUNICATIONS_READ,
+    COMMUNICATIONS_READ_PRIVATE,
+    COMMUNICATIONS_REPLY,
+    COMMUNICATIONS_MANAGE,
 ]
 
 # ── Roles ───────────────────────────────────────────────────────────────────
@@ -111,6 +119,9 @@ ROLE_DEFINITIONS = {
             MODERATION_MANAGE,
             SUPPORT_MANAGE,
             SUBSCRIPTIONS_READ,
+            COMMUNICATIONS_READ,
+            COMMUNICATIONS_REPLY,
+            COMMUNICATIONS_MANAGE,
         ],
     },
     ADMIN_OPERATIONS: {
@@ -137,6 +148,9 @@ ROLE_DEFINITIONS = {
             QUOTES_READ,
             ORDERS_READ,
             PRAGMADINARS_READ,
+            COMMUNICATIONS_READ,
+            COMMUNICATIONS_REPLY,
+            COMMUNICATIONS_MANAGE,
         ],
     },
     ADMIN_FINANCE: {

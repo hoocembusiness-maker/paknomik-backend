@@ -21,6 +21,7 @@ from django.conf import settings  # type: ignore
 from django.contrib.staticfiles.urls import staticfiles_urlpatterns
 from django.views.static import serve
 
+from communication_hub.webhooks import InstagramWebhook, MessengerWebhook, WhatsAppWebhook
 from pakmedia import views as pakmedia_views
 from user.oauth_views import GoogleOAuthLoginView
 urlpatterns = [
@@ -28,6 +29,10 @@ urlpatterns = [
     ,path('',include('home.urls')),
     path('',include('user.urls')),
     path('api/pakmedia/', include('pakmedia.urls')),
+    path('api/admin/hub/', include('communication_hub.urls')),
+    path('api/webhooks/whatsapp/', WhatsAppWebhook.as_view(), name='hub_whatsapp_webhook'),
+    path('api/webhooks/messenger/', MessengerWebhook.as_view(), name='hub_messenger_webhook'),
+    path('api/webhooks/instagram/', InstagramWebhook.as_view(), name='hub_instagram_webhook'),
     path('api/', include('user.api.urls')),
     path('pakmedia/<slug:slug>/', pakmedia_views.post_page, name='pakmedia_page'),
     path('sitemap.xml', pakmedia_views.sitemap, name='sitemap'),
