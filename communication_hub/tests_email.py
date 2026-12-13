@@ -1,7 +1,9 @@
+import json
 from email.message import EmailMessage as Mail
 from email.utils import format_datetime
 from unittest import mock
 
+from django.test import override_settings
 from django.utils import timezone
 
 from communication_hub import mailbox
@@ -53,6 +55,7 @@ class FakeImap:
         return 'OK', [(f'1 (RFC822.SIZE {len(raw)} BODY[] {{{len(raw)}}}'.encode(), raw), b')']
 
 
+@override_settings(RESEND_API_KEY='')
 class EmailTests(Base):
     def fetch(self, *mails):
         server = FakeImap(list(mails))
@@ -140,3 +143,20 @@ class EmailTests(Base):
         self.assertEqual(response.status_code, 503)
         self.assertIn('error', response.data)
         self.assertFalse(EmailMessage.objects.filter(is_outbound=True).exists())
+
+    @override_settings(RESEND_API_KEY='test-key')
+    def test_a_reply_goes_through_resend_when_it_is_configured(self):
+        self.fetch(mail('<a@x>'))
+        conversation = Conversation.objects.get(source_type='email')
+        with mock.patch.dict('os.environ', {'HUB_IMAP_PASSWORD': 'test-only'}), \
+                mock.patch('smtplib.SMTP_SSL') as smtp, \
+                mock.patch('urllib.request.urlopen') as urlopen:
+            urlopen.return_value.__enter__.return_value.status = 200
+            response = self.reply(conversation)
+        self.assertEqual(response.status_code, 201)
+        smtp.assert_not_called()
+        sent = json.loads(urlopen.call_args.args[0].data)
+        self.assertEqual(sent['from'], 'Paknomik <contact@paknomik.com>')
+        self.assertEqual(sent['to'], ['client@example.com'])
+        self.assertEqual(sent['reply_to'], ['contact@paknomik.com'])
+        self.assertEqual(sent['headers']['In-Reply-To'], '<a@x>')

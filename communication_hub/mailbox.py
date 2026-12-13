@@ -1,4 +1,7 @@
-"""SpaceMail: reads the inbox over IMAP and sends replies over SMTP.
+"""SpaceMail: reads the inbox over IMAP and sends replies.
+
+Replies go through Resend (HTTPS) when RESEND_API_KEY is set, because the production
+host blocks outbound SMTP, and through SpaceMail's SMTP server otherwise.
 
 The mailbox is opened read-only: nothing is marked as read, moved or deleted.
 Sent replies are kept in the Hub; they are not copied to SpaceMail's "Sent" folder.
@@ -25,7 +28,9 @@ from email.message import EmailMessage as OutgoingMail
 from email.utils import formataddr, formatdate, getaddresses, make_msgid, parsedate_to_datetime
 from html.parser import HTMLParser
 
+from django.conf import settings as django_settings
 from django.core.exceptions import ValidationError
+from django.core.mail import EmailMessage as DjangoMail, get_connection
 from django.core.validators import validate_email
 from django.utils import timezone
 
@@ -87,14 +92,56 @@ def send_reply(thread_key, body, sender) -> EmailMessage:
     if not subject.lower().startswith('re:'):
         subject = f'Re: {subject}'[:255]
     message_id = make_msgid(domain=settings['user'].rsplit('@', 1)[-1])
+    headers = {'Message-ID': message_id, 'In-Reply-To': parent.message_id,
+               'References': parent.message_id}
+    if django_settings.RESEND_API_KEY:
+        _send_with_resend(settings['user'], recipient, subject, body, headers, thread_key)
+    else:
+        _send_with_smtp(settings, recipient, subject, body, headers, thread_key)
+
+    return EmailMessage.objects.create(
+        message_id=message_id,
+        thread_key=thread_key,
+        from_name='Paknomik',
+        from_address=settings['user'],
+        to_addresses=recipient,
+        subject=subject,
+        body=body,
+        is_outbound=True,
+        sent_by=sender,
+        sent_at=timezone.now(),
+    )
+
+
+def _send_with_resend(address, recipient, subject, body, headers, thread_key):
+    mail = DjangoMail(
+        subject,
+        body,
+        formataddr(('Paknomik', address)),
+        [recipient],
+        reply_to=[address],
+        headers=headers,
+        connection=get_connection('user.email_backends.ResendEmailBackend'),
+    )
+    try:
+        mail.send()
+    except OSError as error:
+        logger.exception('Resend refused a reply in thread %s', thread_key)
+        if str(error).startswith(('Resend HTTP 401', 'Resend HTTP 403')):
+            raise MailboxError(
+                "Resend refuse l'envoi : vérifiez la clé et le domaine paknomik.com."
+            ) from error
+        raise MailboxError("L'e-mail n'a pas pu être envoyé. Réessayez.") from error
+
+
+def _send_with_smtp(settings, recipient, subject, body, headers, thread_key):
     mail = OutgoingMail()
     mail['From'] = formataddr(('Paknomik', settings['user']))
     mail['To'] = recipient
     mail['Subject'] = subject
     mail['Date'] = formatdate(localtime=True)
-    mail['Message-ID'] = message_id
-    mail['In-Reply-To'] = parent.message_id
-    mail['References'] = parent.message_id
+    for name, value in headers.items():
+        mail[name] = value
     mail.set_content(body)
 
     try:
@@ -113,19 +160,6 @@ def send_reply(thread_key, body, sender) -> EmailMessage:
     except (OSError, smtplib.SMTPException) as error:
         logger.exception('Could not send a reply in thread %s', thread_key)
         raise MailboxError("L'e-mail n'a pas pu être envoyé. Réessayez.") from error
-
-    return EmailMessage.objects.create(
-        message_id=message_id,
-        thread_key=thread_key,
-        from_name='Paknomik',
-        from_address=settings['user'],
-        to_addresses=recipient,
-        subject=subject,
-        body=body,
-        is_outbound=True,
-        sent_by=sender,
-        sent_at=timezone.now(),
-    )
 
 
 def fetch(days=DEFAULT_DAYS, limit=MAX_NEW_PER_RUN) -> dict:

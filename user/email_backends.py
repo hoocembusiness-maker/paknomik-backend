@@ -50,6 +50,8 @@ class ResendEmailBackend(BaseEmailBackend):
             payload['bcc'] = list(message.bcc)
         if message.reply_to:
             payload['reply_to'] = list(message.reply_to)
+        if message.extra_headers:
+            payload['headers'] = dict(message.extra_headers)
 
         timeout = int(getattr(settings, 'EMAIL_TIMEOUT', 20) or 20)
         request = urllib.request.Request(
