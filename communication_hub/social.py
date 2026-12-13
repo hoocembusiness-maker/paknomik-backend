@@ -26,6 +26,8 @@ from communication_hub.models import SocialMessage
 logger = logging.getLogger(__name__)
 
 REPLY_WINDOW = timedelta(hours=24)
+#: How long after a reply an identical message from the Page counts as its echo.
+ECHO_DELAY = timedelta(minutes=2)
 #: Error subcodes Meta returns when that window is closed (Messenger, Instagram).
 OUTSIDE_WINDOW_SUBCODES = {2018278, 2534022}
 
@@ -109,6 +111,8 @@ def _store(network, event):
         return
     if SocialMessage.objects.filter(message_id=message_id).exists():
         return
+    if echo and _sent_from_hub(network.platform, contact_id, body[:5000]):
+        return
     SocialMessage.objects.get_or_create(
         message_id=message_id,
         defaults={
@@ -120,6 +124,18 @@ def _store(network, event):
             'sent_at': _sent_at(event.get('timestamp')),
         },
     )
+
+
+def _sent_from_hub(platform, contact_id, body) -> bool:
+    """Instagram can echo a reply under another id than the one returned when sending it."""
+    return SocialMessage.objects.filter(
+        platform=platform,
+        contact_id=contact_id,
+        body=body,
+        is_outbound=True,
+        sent_by__isnull=False,
+        created_at__gte=timezone.now() - ECHO_DELAY,
+    ).exists()
 
 
 def _body(message) -> str:
@@ -190,6 +206,7 @@ def send_reply(network: Network, contact_id: str, body: str, sender) -> SocialMe
         },
         method='POST',
     )
+    started = timezone.now()
     try:
         with urllib.request.urlopen(request, timeout=20) as response:
             message_id = json.load(response)['message_id']
@@ -212,6 +229,17 @@ def send_reply(network: Network, contact_id: str, body: str, sender) -> SocialMe
             'sent_at': timezone.now(),
         },
     )
+    # An echo under another id may have arrived before this reply was saved.
+    early_echo = SocialMessage.objects.filter(
+        platform=network.platform,
+        contact_id=contact_id,
+        body=body,
+        is_outbound=True,
+        sent_by__isnull=True,
+        created_at__gte=started,
+    ).first()
+    if early_echo:
+        early_echo.delete()
     return sent
 
 

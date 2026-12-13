@@ -7,6 +7,7 @@ from unittest import mock
 
 from django.test import Client
 
+from communication_hub import social
 from communication_hub.models import Conversation, SocialMessage
 from communication_hub.tests import BASE, Base, client_for
 
@@ -95,6 +96,31 @@ class MessengerTests(Base):
         conversation = Conversation.objects.get(source_type='messenger')
         self.assertEqual(conversation.entries.count(), 2)
         self.assertEqual(SocialMessage.objects.get(message_id='m.out').sent_by, self.owner)
+
+    def test_an_echo_under_another_id_is_not_duplicated(self):
+        self.post(event())
+        with mock.patch('urllib.request.urlopen', return_value=answer({'message_id': 'm.out'})):
+            self.assertEqual(self.reply().status_code, 201)
+        self.post(event(mid='m.other', text='Avec plaisir.', echo=True))
+        self.assertEqual(SocialMessage.objects.filter(is_outbound=True).count(), 1)
+        # Something else written from Meta's own inbox is still kept.
+        self.post(event(mid='m.inbox', text='Depuis Meta', echo=True))
+        self.assertEqual(SocialMessage.objects.filter(is_outbound=True).count(), 2)
+
+    def test_an_echo_arriving_before_the_reply_is_saved_is_removed(self):
+        self.post(event())
+
+        def meta(*args, **kwargs):
+            social.receive(social.MESSENGER, event(mid='m.early', text='Avec plaisir.', echo=True))
+            return answer({'message_id': 'm.out'})
+
+        with self.captureOnCommitCallbacks(execute=True):
+            with mock.patch('urllib.request.urlopen', side_effect=meta):
+                self.assertEqual(self.reply().status_code, 201)
+        self.assertEqual(
+            list(SocialMessage.objects.filter(is_outbound=True).values_list('message_id', flat=True)),
+            ['m.out'],
+        )
 
     def test_no_reply_after_24_hours(self):
         self.post(event(age=25 * 3600))
