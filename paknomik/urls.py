@@ -30,6 +30,7 @@ urlpatterns = [
     path('',include('user.urls')),
     path('api/pakmedia/', include('pakmedia.urls')),
     path('api/admin/hub/', include('communication_hub.urls')),
+    path('api/crm/v2/', include('crm.urls')),
     path('api/webhooks/whatsapp/', WhatsAppWebhook.as_view(), name='hub_whatsapp_webhook'),
     path('api/webhooks/messenger/', MessengerWebhook.as_view(), name='hub_messenger_webhook'),
     path('api/webhooks/instagram/', InstagramWebhook.as_view(), name='hub_instagram_webhook'),

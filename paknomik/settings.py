@@ -105,6 +105,7 @@ INSTALLED_APPS = [
     'buyer_space.apps.BuyerSpaceConfig',
     'pakmedia.apps.PakmediaConfig',
     'communication_hub.apps.CommunicationHubConfig',
+    'crm.apps.CrmConfig',
 
 ]
 
