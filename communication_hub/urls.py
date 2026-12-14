@@ -20,6 +20,11 @@ urlpatterns = [
         name='hub_entries',
     ),
     path(
+        'conversations/<int:pk>/entries/<int:entry_id>/file/',
+        api.EntryFileView.as_view(),
+        name='hub_entry_file',
+    ),
+    path(
         'conversations/<int:pk>/read/',
         api.ConversationReadView.as_view(),
         name='hub_read',

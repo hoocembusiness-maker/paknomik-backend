@@ -69,23 +69,26 @@ def mark_read(conversation, user):
     )
 
 
-def entry_texts(entries) -> dict:
-    """Full text of each entry, read from the source tables with one query per model."""
+def entry_contents(entries) -> tuple[dict, dict]:
+    """Full text and file of each entry, read from the source tables, one query per model."""
     by_type = defaultdict(list)
     for entry in entries:
         by_type[entry.source_content_type].append(entry)
-    texts = {}
+    texts, files = {}, {}
     for content_type, group in by_type.items():
         model = content_type.model_class()
         adapter = adapter_for(model)
         if adapter is None:
             continue
         rows = model.objects.in_bulk([entry.source_object_id for entry in group])
+        describe = getattr(adapter, 'file', None)
         for entry in group:
             row = rows.get(entry.source_object_id)
             if row is not None:
                 texts[entry.pk] = adapter.text(row)
-    return texts
+                if describe and (found := describe(row)):
+                    files[entry.pk] = found
+    return texts, files
 
 
 def timeline(conversation):

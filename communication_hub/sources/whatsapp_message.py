@@ -37,5 +37,11 @@ def text(obj):
     return f'{obj.body}\n\n⚠ Non distribué par WhatsApp.' if obj.failed else obj.body
 
 
+def file(obj):
+    if not obj.media_type:
+        return None
+    return {'name': obj.media_name, 'type': obj.media_type}
+
+
 def backfill():
     return WhatsAppMessage.objects.select_related('sent_by').order_by('sent_at', 'id')

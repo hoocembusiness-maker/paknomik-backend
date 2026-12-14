@@ -41,7 +41,7 @@ def link_payload(link) -> dict:
     }
 
 
-def entry_payload(entry, texts, *, restricted) -> dict:
+def entry_payload(entry, texts, files, *, restricted) -> dict:
     # Staff wrote the notes: they are never part of the private exchange.
     restricted = restricted and entry.kind != HubEntry.Kind.NOTE
     return {
@@ -50,6 +50,7 @@ def entry_payload(entry, texts, *, restricted) -> dict:
         'direction': entry.direction,
         'author': person_payload(entry.author),
         'body': None if restricted else texts.get(entry.pk, ''),
+        'file': None if restricted else files.get(entry.pk),
         'restricted': restricted,
         'occurredAt': entry.occurred_at,
     }

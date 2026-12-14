@@ -1,5 +1,7 @@
 """Staff API, mounted under /api/admin/hub/."""
 
+from django.http import HttpResponse
+from django.utils.http import content_disposition_header
 from rest_framework import status
 from rest_framework.exceptions import ValidationError
 from rest_framework.generics import get_object_or_404
@@ -7,8 +9,8 @@ from rest_framework.pagination import CursorPagination
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from communication_hub import actions, mailbox, serializers, services
-from communication_hub.models import Conversation, HubEntry
+from communication_hub import actions, mailbox, serializers, services, whatsapp
+from communication_hub.models import Conversation, HubEntry, WhatsAppMessage
 from communication_hub.permissions import (
     HUB_PERMISSIONS,
     can_manage,
@@ -135,7 +137,9 @@ class ConversationReplyView(HubView):
     def post(self, request, pk):
         rbac.require_permission(request.user, rbac.COMMUNICATIONS_REPLY)
         conversation = self.get_conversation(pk)
-        actions.reply(conversation, request.user, request.data.get('body'))
+        actions.reply(
+            conversation, request.user, request.data.get('body'), request.FILES.get('file')
+        )
         services.mark_read(conversation, request.user)
         return Response({'ok': True}, status=status.HTTP_201_CREATED)
 
@@ -149,7 +153,7 @@ class ConversationEntriesView(HubView):
             services.timeline(conversation), request, view=self
         )
         # Private text is not even loaded without the permission; notes always are.
-        texts = services.entry_texts(
+        texts, files = services.entry_contents(
             [e for e in page if not restricted or e.kind == HubEntry.Kind.NOTE]
         )
         private_text_served = any(entry.kind != HubEntry.Kind.NOTE for entry in page)
@@ -162,8 +166,34 @@ class ConversationEntriesView(HubView):
                 request=request,
             )
         return paginator.get_paginated_response(
-            [serializers.entry_payload(entry, texts, restricted=restricted) for entry in page]
+            [
+                serializers.entry_payload(entry, texts, files, restricted=restricted)
+                for entry in page
+            ]
         )
+
+
+class EntryFileView(HubView):
+    """The photo or file of one message, only for staff who can read its text."""
+
+    def get(self, request, pk, entry_id):
+        conversation = self.get_conversation(pk)
+        if conversation.is_private and not can_read_private(request.user):
+            return Response({'error': 'Contenu privé.'}, status=status.HTTP_403_FORBIDDEN)
+        entry = get_object_or_404(conversation.entries.all(), pk=entry_id)
+        message = entry.source
+        if not isinstance(message, WhatsAppMessage) or not message.media_type:
+            return Response({'error': 'Pas de fichier.'}, status=status.HTTP_404_NOT_FOUND)
+        try:
+            data = whatsapp.load_file(message)
+        except whatsapp.WhatsAppError as error:
+            return Response({'error': str(error)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        # The sender chose the type: always a download, never a page of this site.
+        response = HttpResponse(data, content_type='application/octet-stream')
+        response['Content-Disposition'] = content_disposition_header(True, message.media_name)
+        response['X-Content-Type-Options'] = 'nosniff'
+        response['Cache-Control'] = 'private, no-store'
+        return response
 
 
 class ConversationReadView(HubView):

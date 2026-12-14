@@ -6,6 +6,7 @@ import time
 import urllib.error
 from unittest import mock
 
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import Client
 
 from communication_hub.models import Conversation, WhatsAppMessage
@@ -114,3 +115,79 @@ class WhatsAppTests(Base):
             response = self.reply()
         self.assertEqual(response.status_code, 503)
         self.assertFalse(WhatsAppMessage.objects.filter(is_outbound=True).exists())
+
+    def media_event(self, **detail):
+        payload = event(message_id='wamid.media')
+        message = payload['entry'][0]['changes'][0]['value']['messages'][0]
+        del message['text']
+        message['type'] = 'document'
+        message['document'] = {'id': '900', 'mime_type': 'application/pdf', **detail}
+        return payload
+
+    def file_url(self, conversation):
+        entry = conversation.entries.get()
+        return f'{BASE}/conversations/{conversation.pk}/entries/{entry.pk}/file/'
+
+    def test_a_received_file_is_kept_and_served_only_to_staff(self):
+        answers = [
+            io.BytesIO(json.dumps({'url': 'https://lookaside.fbsbx.com/f/900'}).encode()),
+            io.BytesIO(b'%PDF-content'),
+        ]
+        with mock.patch('urllib.request.urlopen', side_effect=answers):
+            self.post(self.media_event(filename='devis.pdf', caption='Notre devis'))
+        conversation = Conversation.objects.get(source_type='whatsapp')
+        entries = client_for(self.owner).get(f'{BASE}/conversations/{conversation.pk}/entries/').data['results']
+        self.assertEqual(entries[0]['body'], '[Document] Notre devis')
+        self.assertEqual(entries[0]['file'], {'name': 'devis.pdf', 'type': 'application/pdf'})
+        response = client_for(self.owner).get(self.file_url(conversation))
+        self.assertEqual(response.content, b'%PDF-content')
+        self.assertEqual(response['Content-Type'], 'application/octet-stream')
+        self.assertIn('attachment', response['Content-Disposition'])
+        self.assertEqual(Client().get(self.file_url(conversation)).status_code, 401)
+
+    def test_the_token_is_never_sent_outside_meta_and_the_file_is_retried(self):
+        forged = io.BytesIO(json.dumps({'url': 'https://fbsbx.com.evil.test/f'}).encode())
+        with mock.patch('urllib.request.urlopen', return_value=forged) as urlopen, \
+                self.assertLogs('communication_hub.whatsapp', 'WARNING'):
+            self.assertEqual(self.post(self.media_event()).status_code, 200)
+        self.assertEqual(urlopen.call_count, 1)
+        conversation = Conversation.objects.get(source_type='whatsapp')
+        with mock.patch('urllib.request.urlopen', side_effect=OSError), \
+                self.assertLogs('django.request', 'ERROR'):
+            self.assertEqual(client_for(self.owner).get(self.file_url(conversation)).status_code, 503)
+
+    def test_staff_can_send_a_file(self):
+        self.post(event())
+        conversation = Conversation.objects.get(source_type='whatsapp')
+        answers = [
+            io.BytesIO(json.dumps({'id': 'media-1'}).encode()),
+            io.BytesIO(json.dumps({'messages': [{'id': 'wamid.out'}]}).encode()),
+        ]
+        url = f'{BASE}/conversations/{conversation.pk}/replies/'
+        upload = SimpleUploadedFile('offre.pdf', b'%PDF-offre', content_type='text/html')
+        with mock.patch('urllib.request.urlopen', side_effect=answers) as urlopen:
+            response = client_for(self.owner).post(url, {'file': upload}, format='multipart')
+        self.assertEqual(response.status_code, 201, response.data)
+        uploaded, sent = [call.args[0] for call in urlopen.call_args_list]
+        self.assertIn(b'Content-Type: application/pdf', uploaded.data)
+        self.assertIn(b'%PDF-offre', uploaded.data)
+        self.assertEqual(
+            json.loads(sent.data)['document'], {'id': 'media-1', 'filename': 'offre.pdf'}
+        )
+        message = WhatsAppMessage.objects.get(message_id='wamid.out')
+        self.assertEqual(message.body, '[Document] offre.pdf')
+        self.assertEqual(bytes(message.file.data), b'%PDF-offre')
+
+    def test_an_unaccepted_file_is_not_sent(self):
+        self.post(event())
+        conversation = Conversation.objects.get(source_type='whatsapp')
+        upload = SimpleUploadedFile('page.html', b'<script>')
+        with mock.patch('urllib.request.urlopen') as urlopen, \
+                self.assertLogs('django.request', 'ERROR'):
+            response = client_for(self.owner).post(
+                f'{BASE}/conversations/{conversation.pk}/replies/',
+                {'file': upload},
+                format='multipart',
+            )
+        self.assertEqual(response.status_code, 503)
+        urlopen.assert_not_called()

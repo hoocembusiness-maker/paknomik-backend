@@ -220,6 +220,10 @@ class WhatsAppMessage(models.Model):
     is_outbound = models.BooleanField(default=False)
     #: WhatsApp reported that it could not deliver this reply.
     failed = models.BooleanField(default=False)
+    #: Set when the message carries a photo or a file.
+    media_id = models.CharField(max_length=100, blank=True)
+    media_type = models.CharField(max_length=100, blank=True)
+    media_name = models.CharField(max_length=255, blank=True)
     sent_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,
@@ -235,6 +239,18 @@ class WhatsAppMessage(models.Model):
 
     def __str__(self):
         return f'WhatsApp +{self.contact_number} ({self.pk})'
+
+
+class WhatsAppFile(models.Model):
+    """Content of a photo or file, kept in the database: it must never have a public URL."""
+
+    message = models.OneToOneField(
+        WhatsAppMessage, on_delete=models.CASCADE, related_name='file'
+    )
+    data = models.BinaryField()
+
+    def __str__(self):
+        return f'WhatsApp file of message {self.message_id}'
 
 
 class SocialMessage(models.Model):

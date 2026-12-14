@@ -130,9 +130,15 @@ def add_note(conversation, user, body) -> InternalNote:
 
 
 @transaction.atomic
-def reply(conversation, user, body):
+def reply(conversation, user, body, upload=None):
     """Answer the contact: through the channel they wrote on."""
-    body = clean_body(body)
+    if upload is None:
+        body = clean_body(body)
+    else:
+        if conversation.source_type != Conversation.Source.WHATSAPP:
+            raise ValidationError({'error': 'Les fichiers ne sont pas encore pris en charge ici.'})
+        # A file can go without text.
+        body = clean_body(body) if str(body or '').strip() else ''
     if conversation.source_type == Conversation.Source.EMAIL:
         try:
             sent = mailbox.send_reply(conversation.thread_key, body, user)
@@ -142,7 +148,7 @@ def reply(conversation, user, body):
     elif conversation.source_type == Conversation.Source.WHATSAPP:
         number = conversation.thread_key.split(':', 1)[1]
         try:
-            sent = whatsapp.send_reply(number, body, user)
+            sent = whatsapp.send_reply(number, body, user, upload)
         except whatsapp.WhatsAppError as error:
             raise NotSent({'error': str(error)}) from error
         whatsapp_message.ingest(sent)
