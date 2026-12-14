@@ -16,6 +16,8 @@ from rest_framework.exceptions import PermissionDenied
 USERS_READ = "users.read"
 USERS_UPDATE = "users.update"
 USERS_SUSPEND = "users.suspend"
+#: Sign in as another account. Only ultra-administrators hold it.
+USERS_IMPERSONATE = "users.impersonate"
 SUPPLIERS_READ = "suppliers.read"
 SUPPLIERS_MANAGE = "suppliers.manage"
 PRODUCTS_MANAGE = "products.manage"
@@ -54,6 +56,7 @@ ALL_PERMISSIONS = [
     USERS_READ,
     USERS_UPDATE,
     USERS_SUSPEND,
+    USERS_IMPERSONATE,
     SUPPLIERS_READ,
     SUPPLIERS_MANAGE,
     PRODUCTS_MANAGE,

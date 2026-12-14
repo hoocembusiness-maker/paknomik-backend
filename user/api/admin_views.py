@@ -443,20 +443,28 @@ class AdminImpersonateView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, user_id):
-        if not _require_staff(request.user):
-            return _staff_forbidden()
+        denied = _deny(request, rbac.USERS_IMPERSONATE)
+        if denied:
+            return denied
 
         try:
             target = User.objects.select_related("supplier").get(pk=user_id, is_active=True)
         except User.DoesNotExist:
             return Response({"error": "User not found"}, status=status.HTTP_404_NOT_FOUND)
 
-        if target.is_staff:
+        if target.is_staff or target.is_superuser:
             return Response(
                 {"error": "Cannot impersonate staff accounts"},
                 status=status.HTTP_403_FORBIDDEN,
             )
 
+        rbac.log_audit(
+            request.user,
+            "users.impersonate",
+            entity_type="User",
+            entity_id=target.pk,
+            request=request,
+        )
         payload = _auth_payload(target)
         payload["isImpersonating"] = True
 

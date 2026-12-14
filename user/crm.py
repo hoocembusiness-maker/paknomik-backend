@@ -215,15 +215,22 @@ def sync_contact_from_buyer(
         parts = label.split(None, 1)
         first = parts[0] if parts else label
         last = parts[1] if len(parts) > 1 else ""
-        contact, _ = ensure_contact(
-            supplier,
-            company,
-            consent=True,
-            first_name=first[:120],
-            last_name=last[:120],
-            email=(guest_email or "")[:254],
-            phone=(guest_phone or "")[:40],
+        identity = {
+            "first_name": first[:120],
+            "last_name": last[:120],
+            "email": (guest_email or "")[:254],
+            "phone": (guest_phone or "")[:40],
+        }
+        # The same guest sent again (or replayed by a later step) is one contact.
+        # Only an identical name, e-mail and phone count: nothing typed is merged.
+        contact = (
+            contacts_for(supplier, include_archived=True)
+            .filter(company=company, user__isnull=True, **identity)
+            .order_by("pk")
+            .first()
         )
+        if contact is None:
+            contact, _ = ensure_contact(supplier, company, consent=True, **identity)
 
     contact.last_interaction_at = now
     contact.save(update_fields=["last_interaction_at", "updated_at"])
@@ -656,7 +663,8 @@ def supplier_matches_category_intent(supplier, subcategory) -> bool:
 def sync_from_category_intent(supplier, buyer, subcategory, *, via="search_filter"):
     """
     Qualified buyer intent: category + subcategory filter or saved buyer interest.
-    Coordinates are shared with the supplier (consent=True) without Pak-dating.
+    Searching is not asking to be contacted: e-mail and phone are shared with
+    Premium suppliers only (product decision), and stay masked for the others.
     """
     from user.models import Opportunity
 
@@ -685,10 +693,12 @@ def sync_from_category_intent(supplier, buyer, subcategory, *, via="search_filte
                 "et votre catalogue correspond."
             )
 
+    from pakmedia.services import PLAN_PREMIUM, plan_for
+
     contact = sync_contact_from_buyer(
         supplier,
         buyer=buyer,
-        consent=True,
+        consent=plan_for(supplier) == PLAN_PREMIUM,
         interaction_title=title,
         interaction_body=body,
     )

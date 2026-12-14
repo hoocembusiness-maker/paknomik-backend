@@ -115,7 +115,14 @@ class CrmCompanyListView(SupplierScopedView):
                 | Q(sector__icontains=search)
                 | Q(contacts__first_name__icontains=search)
                 | Q(contacts__last_name__icontains=search)
-                | Q(contacts__email__icontains=search)
+                # A masked address must not be findable by typing it.
+                | (
+                    Q(contacts__email__icontains=search)
+                    & (
+                        Q(contacts__contact_consent=True)
+                        | Q(contacts__user__isnull=True)
+                    )
+                )
             ).distinct()
         status_filter = (request.query_params.get("status") or "").strip()
         if status_filter:
@@ -240,7 +247,11 @@ class CrmContactListView(SupplierScopedView):
             qs = qs.filter(
                 Q(first_name__icontains=search)
                 | Q(last_name__icontains=search)
-                | Q(email__icontains=search)
+                # A masked address must not be findable by typing it.
+                | (
+                    Q(email__icontains=search)
+                    & (Q(contact_consent=True) | Q(user__isnull=True))
+                )
                 | Q(company__name__icontains=search)
             )
         return Response(

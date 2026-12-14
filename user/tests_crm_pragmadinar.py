@@ -889,7 +889,7 @@ class QuoteToCrmTests(TestCase):
         self.assertEqual(payload["email"], "")
         self.assertEqual(payload["phone"], "")
 
-    def test_category_intent_reveals_buyer_coordinates(self):
+    def test_category_intent_keeps_buyer_coordinates_masked(self):
         Product.objects.create(
             supplier=self.supplier,
             name="Carton plat",
@@ -903,8 +903,8 @@ class QuoteToCrmTests(TestCase):
             via="search_filter",
         )
         payload = crm.contact_payload(contact)
-        self.assertFalse(payload["masked"])
-        self.assertEqual(payload["email"], self.buyer.email)
+        self.assertTrue(payload["masked"])
+        self.assertEqual(payload["email"], "")
         opportunity = crm.opportunities_for(self.supplier).get(contact=contact)
         self.assertEqual(opportunity.source, Opportunity.Source.CATEGORY_INTENT)
 
@@ -929,7 +929,7 @@ class QuoteToCrmTests(TestCase):
             self.buyer, self.subcategory
         )
         contact = crm.contacts_for(self.supplier).get()
-        self.assertTrue(crm.contact_payload(contact)["email"])
+        self.assertEqual(crm.contact_payload(contact)["email"], "")
 
 
 class CategoryIntentSearchApiTests(TestCase):
@@ -973,7 +973,7 @@ class CategoryIntentSearchApiTests(TestCase):
         )
         self.assertEqual(response.status_code, 200)
         contact = crm.contacts_for(self.supplier).get()
-        self.assertEqual(crm.contact_payload(contact)["email"], self.buyer.email)
+        self.assertEqual(crm.contact_payload(contact)["email"], "")
 
     def test_subcategory_keyword_in_query_creates_crm_contact(self):
         from user.search_vocabulary import resolve_subcategories_from_query
@@ -985,7 +985,7 @@ class CategoryIntentSearchApiTests(TestCase):
         response = self.client.get(reverse("api_products"), {"q": "carton"})
         self.assertEqual(response.status_code, 200)
         contact = crm.contacts_for(self.supplier).get()
-        self.assertEqual(crm.contact_payload(contact)["email"], self.buyer.email)
+        self.assertEqual(crm.contact_payload(contact)["email"], "")
 
     def test_search_vocabulary_api_returns_descriptor(self):
         response = self.client.get(reverse("api_search_vocabulary"), {"summary": "1"})
