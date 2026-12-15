@@ -3766,6 +3766,7 @@ class BuyerProfileView(APIView):
             "address": user.address or "",
             "natureOfActivity": user.nature_of_activity or "",
             "annualPurchaseVolume": user.annual_purchase_volume or "",
+            "shareContactWithPremium": user.share_contact_with_premium,
             "profilePicture": _buyer_profile_picture_url(request, user),
             "wilayaOptions": [
                 {"value": value, "label": label}
@@ -3813,6 +3814,11 @@ class BuyerProfileView(APIView):
             user.nature_of_activity = data["natureOfActivity"] or None
         if "annualPurchaseVolume" in data:
             user.annual_purchase_volume = data["annualPurchaseVolume"] or None
+        share = data.get("shareContactWithPremium")
+        if share is not None and share != user.share_contact_with_premium:
+            user.share_contact_with_premium = share
+            # Kept on withdrawal too: it dates the buyer's latest choice.
+            user.share_contact_with_premium_at = timezone.now()
 
         profile_picture = request.FILES.get("profilePicture")
         if profile_picture:

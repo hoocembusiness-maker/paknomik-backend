@@ -40,6 +40,12 @@ class User(AbstractUser):
     company_name = models.CharField(max_length=255, blank=True, null=True)
     nature_of_activity = models.CharField(max_length=100, blank=True, null=True)
     annual_purchase_volume = models.CharField(max_length=100, blank=True, null=True)
+    share_contact_with_premium = models.BooleanField(
+        default=False,
+        help_text="L'acheteur autorise les fournisseurs Premium à voir son e-mail et son "
+        "téléphone.",
+    )
+    share_contact_with_premium_at = models.DateTimeField(null=True, blank=True)
     wilaya = models.CharField(max_length=100, blank=True, null=True)
     address = models.TextField(blank=True, null=True)
     phone_number = models.CharField(max_length=20, blank=True, null=True)

@@ -61,7 +61,19 @@ def can_reveal_contact(contact) -> bool:
     if contact.user_id is None:
         # Manually entered by the supplier: it is the supplier's own data.
         return True
-    return False
+    return _shared_with_premium(contact)
+
+
+def _shared_with_premium(contact) -> bool:
+    """
+    Read live, never copied onto the contact: the buyer can withdraw the agreement
+    and the supplier's subscription can expire.
+    """
+    if not contact.user.share_contact_with_premium:
+        return False
+    from pakmedia.services import PLAN_PREMIUM, plan_for
+
+    return plan_for(contact.supplier) == PLAN_PREMIUM
 
 
 def contact_payload(contact) -> dict:
@@ -76,7 +88,7 @@ def contact_payload(contact) -> dict:
         "jobTitle": contact.job_title,
         "decisionRole": contact.decision_role,
         "preferredChannel": contact.preferred_channel,
-        "consent": contact.contact_consent,
+        "consent": contact.contact_consent or (contact.user_id is not None and revealed),
         "consentUpdatedAt": contact.consent_updated_at,
         "lastInteractionAt": contact.last_interaction_at,
         "notes": contact.notes,
@@ -90,10 +102,15 @@ def contact_payload(contact) -> dict:
         ),
     }
     if revealed:
+        email, phone = contact.email, contact.phone
+        if contact.user_id and not contact.contact_consent:
+            # A buyer may add a number after the contact was first recorded.
+            email = email or contact.user.email or ""
+            phone = phone or contact.user.phone_number or ""
         payload.update(
             {
-                "email": contact.email,
-                "phone": contact.phone,
+                "email": email,
+                "phone": phone,
                 "whatsapp": contact.whatsapp,
                 "masked": False,
             }

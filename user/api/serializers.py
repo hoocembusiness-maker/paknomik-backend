@@ -3173,6 +3173,7 @@ class BuyerProfileDetailSerializer(serializers.Serializer):
     address = serializers.CharField(allow_blank=True)
     natureOfActivity = serializers.CharField(max_length=100, allow_blank=True)
     annualPurchaseVolume = serializers.CharField(max_length=100, allow_blank=True)
+    shareContactWithPremium = serializers.BooleanField(required=False)
     profilePicture = serializers.CharField(read_only=True, allow_null=True)
     wilayaOptions = serializers.ListField(
         child=serializers.DictField(),

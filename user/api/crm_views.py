@@ -102,6 +102,15 @@ COMPANY_WRITABLE = [
 ]
 
 
+def _premium_shared(supplier, prefix) -> Q:
+    """Buyers whose coordinates this supplier sees because they agreed to it."""
+    from pakmedia.services import PLAN_PREMIUM, plan_for
+
+    if plan_for(supplier) != PLAN_PREMIUM:
+        return Q(pk__in=[])
+    return Q(**{f"{prefix}share_contact_with_premium": True})
+
+
 class CrmCompanyListView(SupplierScopedView):
     def get(self, request):
         supplier, denied = self.get_supplier(request)
@@ -121,6 +130,7 @@ class CrmCompanyListView(SupplierScopedView):
                     & (
                         Q(contacts__contact_consent=True)
                         | Q(contacts__user__isnull=True)
+                        | _premium_shared(supplier, "contacts__user__")
                     )
                 )
             ).distinct()
@@ -238,7 +248,7 @@ class CrmContactListView(SupplierScopedView):
         supplier, denied = self.get_supplier(request)
         if denied:
             return denied
-        qs = crm.contacts_for(supplier)
+        qs = crm.contacts_for(supplier).select_related("user", "supplier")
         company_id = request.query_params.get("companyId")
         if company_id:
             qs = qs.filter(company_id=company_id)
@@ -250,7 +260,11 @@ class CrmContactListView(SupplierScopedView):
                 # A masked address must not be findable by typing it.
                 | (
                     Q(email__icontains=search)
-                    & (Q(contact_consent=True) | Q(user__isnull=True))
+                    & (
+                        Q(contact_consent=True)
+                        | Q(user__isnull=True)
+                        | _premium_shared(supplier, "user__")
+                    )
                 )
                 | Q(company__name__icontains=search)
             )
