@@ -65,7 +65,7 @@ class SearchIntentTests(TestCase):
         )
 
 
-class VisitorAgreementTests(TestCase):
+class PremiumSeesVisitorsTests(TestCase):
     def setUp(self):
         self.buyer = User.objects.create_user(
             username='visitor', email='visitor@example.com', password='x',
@@ -77,55 +77,31 @@ class VisitorAgreementTests(TestCase):
         for field, value in subscription.items():
             setattr(supplier, field, value)
         supplier.save()
-        return supplier, crm.sync_from_boutique_visit(supplier, self.buyer)
+        return crm.sync_from_boutique_visit(supplier, self.buyer)
 
-    def _payload(self, contact):
-        contact.refresh_from_db()
-        contact.user.refresh_from_db()
-        return crm.contact_payload(contact)
-
-    def _agree(self, value):
-        client = APIClient()
-        client.force_authenticate(self.buyer)
-        response = client.patch(
-            reverse('api_buyer_profile'),
-            {'shareContactWithPremium': 'true' if value else 'false'},
-            format='multipart',
-        )
-        self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual(response.data['shareContactWithPremium'], value)
-
-    def test_visitor_is_masked_until_the_buyer_agrees(self):
-        _, contact = self._visit(subscription_type='Gold')
-        self.assertEqual(self._payload(contact)['email'], '')
-
-        self._agree(True)
-        payload = self._payload(contact)
+    def test_a_premium_supplier_sees_a_visitor_directly(self):
+        payload = crm.contact_payload(self._visit(subscription_type='Gold'))
         self.assertEqual(payload['email'], 'visitor@example.com')
         self.assertEqual(payload['phone'], '0550000000')
-        self.assertTrue(payload['consent'])
+        self.assertFalse(payload['masked'])
 
-        self._agree(False)
-        self.assertTrue(self._payload(contact)['masked'])
-
-    def test_agreement_only_opens_premium_suppliers(self):
-        _, classic = self._visit(subscription_type='Classic')
-        _, expired = self._visit(
+    def test_other_suppliers_still_see_a_masked_visitor(self):
+        classic = self._visit(subscription_type='Classic')
+        expired = self._visit(
             subscription_type='Extra',
             subscription_end_date=timezone.now() - timedelta(days=1),
         )
-        self._agree(True)
-        self.assertTrue(self._payload(classic)['masked'])
-        self.assertTrue(self._payload(expired)['masked'])
+        for contact in (classic, expired):
+            self.assertTrue(crm.contact_payload(contact)['masked'])
 
-    def test_saving_the_profile_without_the_box_keeps_the_choice(self):
-        self._agree(True)
-        client = APIClient()
-        client.force_authenticate(self.buyer)
-        client.patch(reverse('api_buyer_profile'), {'name': 'Visiteur'}, format='multipart')
-        self.buyer.refresh_from_db()
-        self.assertTrue(self.buyer.share_contact_with_premium)
-        self.assertIsNotNone(self.buyer.share_contact_with_premium_at)
+    def test_premium_visibility_ends_with_the_subscription(self):
+        contact = self._visit(subscription_type='Extra')
+        self.assertFalse(crm.contact_payload(contact)['masked'])
+        supplier = contact.supplier
+        supplier.subscription_end_date = timezone.now() - timedelta(days=1)
+        supplier.save()
+        contact.refresh_from_db()
+        self.assertTrue(crm.contact_payload(contact)['masked'])
 
 
 class GuestDuplicateTests(TestCase):

@@ -55,7 +55,7 @@ def activities_for(supplier):
 
 
 def can_reveal_contact(contact) -> bool:
-    """True only when the buyer authorised this supplier to see coordinates."""
+    """True when the buyer shared them, the supplier entered them, or it is Premium."""
     if contact.contact_consent:
         return True
     if contact.user_id is None:
@@ -66,18 +66,17 @@ def can_reveal_contact(contact) -> bool:
 
 def _shared_with_premium(contact) -> bool:
     """
-    Read live, never copied onto the contact: the buyer can withdraw the agreement
-    and the supplier's subscription can expire.
+    Product decision: Premium suppliers (Extra, Gold) see the coordinates of every
+    platform buyer they have a contact for (search, visit, favourite). Read live,
+    never copied onto the contact, so it ends when the subscription expires.
     """
-    if not contact.user.share_contact_with_premium:
-        return False
     from pakmedia.services import PLAN_PREMIUM, plan_for
 
     return plan_for(contact.supplier) == PLAN_PREMIUM
 
 
 def contact_payload(contact) -> dict:
-    """Serialize a contact, masking anything the buyer did not authorise."""
+    """Serialize a contact, masking what this supplier may not see."""
     revealed = can_reveal_contact(contact)
     payload = {
         "id": contact.id,

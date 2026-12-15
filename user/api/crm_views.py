@@ -103,12 +103,12 @@ COMPANY_WRITABLE = [
 
 
 def _premium_shared(supplier, prefix) -> Q:
-    """Buyers whose coordinates this supplier sees because they agreed to it."""
+    """Platform buyers whose coordinates a Premium supplier sees."""
     from pakmedia.services import PLAN_PREMIUM, plan_for
 
     if plan_for(supplier) != PLAN_PREMIUM:
         return Q(pk__in=[])
-    return Q(**{f"{prefix}share_contact_with_premium": True})
+    return Q(**{f"{prefix}isnull": False})
 
 
 class CrmCompanyListView(SupplierScopedView):
