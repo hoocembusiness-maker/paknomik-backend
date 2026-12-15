@@ -208,8 +208,15 @@ def _auth_payload(user):
             "isSupplier": bool(user.supplier_id),
             "supplierId": user.supplier_id,
             "isStaff": bool(user.is_staff),
+            "isSalesRep": _is_sales_rep(user),
         },
     }
+
+
+def _is_sales_rep(user) -> bool:
+    from crm.access import is_sales_rep
+
+    return is_sales_rep(user)
 
 
 def _buyer_display_name(user):
@@ -3664,8 +3671,25 @@ class BuyerUpgradeSupplierView(APIView):
 
     permission_classes = [IsAuthenticated]
 
+    def _refuse_sales_rep(self, user):
+        if _is_sales_rep(user):
+            return Response(
+                {
+                    "error": (
+                        "Un compte commercial ne peut pas devenir fournisseur. "
+                        "Il travaille dans l'espace de son entreprise."
+                    ),
+                    "code": "sales_rep",
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return None
+
     def get(self, request):
         user = request.user
+        refused = self._refuse_sales_rep(user)
+        if refused:
+            return refused
         if user.supplier_id:
             return Response(
                 {
@@ -3691,6 +3715,9 @@ class BuyerUpgradeSupplierView(APIView):
 
     def post(self, request):
         user = request.user
+        refused = self._refuse_sales_rep(user)
+        if refused:
+            return refused
         if user.supplier_id:
             return Response(
                 {"error": "You are already registered as a supplier."},

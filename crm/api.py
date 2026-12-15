@@ -49,7 +49,13 @@ class MeView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        return Response({'membership': _workspace(member_for(request.user))})
+        member = member_for(request.user)
+        return Response(
+            {
+                'membership': _workspace(member),
+                'isSalesRep': bool(member and member.role == Role.COMMERCIAL),
+            }
+        )
 
 
 class TeamView(APIView):

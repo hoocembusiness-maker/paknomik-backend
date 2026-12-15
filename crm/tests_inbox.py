@@ -345,3 +345,35 @@ class ChannelTests(InboxBase):
         self.assertEqual(states['paknomik'], 'connected')
         for channel in ('email', 'whatsapp', 'messenger', 'instagram'):
             self.assertEqual(states[channel], 'not_connected', channel)
+
+
+class SalesSpaceTests(InboxBase):
+    def test_a_sales_rep_cannot_become_a_supplier(self):
+        client = client_for(self.rep)
+        self.assertEqual(client.get(reverse('api_buyer_upgrade_supplier')).status_code, 403)
+        response = client.post(
+            reverse('api_buyer_upgrade_supplier'), {'companyName': 'Mon Sarl'}, format='json'
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.data['code'], 'sales_rep')
+        self.rep.refresh_from_db()
+        self.assertIsNone(self.rep.supplier_id)
+        self.assertFalse(Supplier.objects.filter(company_name='Mon Sarl').exists())
+
+    def test_an_ordinary_buyer_still_can(self):
+        response = client_for(self.buyer).get(reverse('api_buyer_upgrade_supplier'))
+        self.assertEqual(response.status_code, 200)
+
+    def test_a_disabled_rep_is_an_ordinary_account_again(self):
+        SupplierMember.objects.filter(user=self.rep).update(status='disabled')
+        self.assertEqual(client_for(self.rep).get(reverse('api_buyer_upgrade_supplier')).status_code, 200)
+
+    def test_the_account_says_whether_it_is_a_sales_rep(self):
+        from user.api.views import _auth_payload
+
+        self.assertTrue(_auth_payload(self.rep)['user']['isSalesRep'])
+        self.assertFalse(_auth_payload(self.boss)['user']['isSalesRep'])
+        self.assertFalse(_auth_payload(self.buyer)['user']['isSalesRep'])
+        me = client_for(self.rep).get(reverse('crm_me')).data
+        self.assertTrue(me['isSalesRep'])
+        self.assertFalse(client_for(self.boss).get(reverse('crm_me')).data['isSalesRep'])

@@ -30,6 +30,15 @@ def member_for(user):
     return None
 
 
+def is_sales_rep(user) -> bool:
+    """A representative: a membership without a supplier of their own."""
+    if not user or not user.is_authenticated or user.supplier_id:
+        return False
+    return SupplierMember.objects.filter(
+        user=user, role=Role.COMMERCIAL, status=Status.ACTIVE
+    ).exists()
+
+
 def visible(queryset, member, owner_field='owner_user'):
     """Restrict CRM rows: a manager sees the supplier's, a representative their own."""
     if member is None:
