@@ -15,6 +15,7 @@ from crm import notifications
 from crm.access import member_for, visible
 from crm.models import (
     AssignmentChange,
+    ChannelMessage,
     Conversation,
     InternalNote,
     Notification,
@@ -205,15 +206,18 @@ def sync_supplier(supplier) -> None:
 # ── Alerts ──────────────────────────────────────────────────────────────────
 
 
-def notify(conversation, kind, text, recipients=None, exclude=None) -> list[Notification]:
+def notify(
+    conversation, kind, text, recipients=None, exclude=None, supplier=None
+) -> list[Notification]:
     recipients = recipients if recipients is not None else recipients_for(conversation)
+    supplier_id = conversation.supplier_id if conversation else supplier.pk
     created = []
     for user in recipients:
         if exclude is not None and user.pk == exclude.pk:
             continue
         created.append(
             Notification.objects.create(
-                supplier_id=conversation.supplier_id,
+                supplier_id=supplier_id,
                 recipient=user,
                 kind=kind,
                 conversation=conversation,
@@ -242,7 +246,7 @@ def notify_unanswered(now=None) -> int:
         notify(
             conversation,
             Notification.Kind.UNANSWERED,
-            f'{buyer_label(conversation.buyer)} attend une réponse depuis plus de 24 heures',
+            f'{customer_name(conversation)} attend une réponse depuis plus de 24 heures',
         )
         conversation.last_reminded_at = now
         conversation.save(update_fields=['last_reminded_at', 'updated_at'])
@@ -273,6 +277,16 @@ def unread_counts(conversations) -> dict[int, int]:
     for c in conversations:
         if c.kind == Kind.RFQ and c.seen_at is None:
             counts[c.pk] = 1
+    mails = [c.pk for c in conversations if c.kind == Kind.EMAIL]
+    if mails:
+        for row in (
+            ChannelMessage.objects.filter(
+                conversation_id__in=mails, direction=ChannelMessage.Direction.IN, is_read=False
+            )
+            .values('conversation_id')
+            .annotate(n=Count('id'))
+        ):
+            counts[row['conversation_id']] = row['n']
     return counts
 
 
@@ -292,12 +306,16 @@ def mark_read(conversation, member) -> None:
             buyer_id=conversation.buyer_id,
             read_by_supplier=False,
         ).exclude(sender_id=member.user_id).update(read_by_supplier=True, read_by_supplier_at=now)
+    elif conversation.kind == Kind.EMAIL:
+        conversation.channel_messages.filter(is_read=False).update(is_read=True)
     elif conversation.seen_at is None:
         conversation.seen_at = now
         conversation.save(update_fields=['seen_at', 'updated_at'])
 
 
 def title_of(conversation) -> str:
+    if conversation.kind == Kind.EMAIL:
+        return conversation.subject or '(sans objet)'
     if conversation.kind == Kind.RFQ and conversation.rfq_id:
         rfq = conversation.rfq
         return (rfq.title or '').strip() or f'Demande de devis #{rfq.pk}'
@@ -305,6 +323,8 @@ def title_of(conversation) -> str:
 
 
 def customer_name(conversation) -> str:
+    if conversation.kind == Kind.EMAIL:
+        return conversation.contact_name or conversation.contact_address or 'Client'
     if conversation.buyer_id:
         return buyer_label(conversation.buyer)
     if conversation.rfq_id:
@@ -313,6 +333,9 @@ def customer_name(conversation) -> str:
 
 
 def last_preview(conversation) -> str:
+    if conversation.kind == Kind.EMAIL:
+        last = conversation.channel_messages.order_by('-sent_at').first()
+        return (last.body if last else '')[:140]
     if conversation.kind == Kind.DIRECT:
         last = (
             Message.objects.filter(
@@ -358,6 +381,30 @@ def timeline(conversation, viewer) -> list[dict]:
                     'at': m.created_at,
                     # Only what Paknomik really records: the buyer opening the message.
                     'deliveryStatus': None if inbound else ('read' if m.read_by_buyer else 'sent'),
+                }
+            )
+    elif conversation.kind == Kind.EMAIL:
+        for m in conversation.channel_messages.select_related('sent_by').prefetch_related('attachments'):
+            inbound = m.direction == ChannelMessage.Direction.IN
+            entries.append(
+                {
+                    'id': f'c{m.pk}',
+                    'type': 'message',
+                    'direction': 'inbound' if inbound else 'outbound',
+                    'author': (m.from_name or m.from_address) if inbound else person_name(m.sent_by),
+                    'body': m.body,
+                    'at': m.sent_at,
+                    # An accepted hand-over to the mail server, not a delivery receipt.
+                    'deliveryStatus': None if inbound else 'sent',
+                    'attachments': [
+                        {
+                            'id': a.pk,
+                            'name': a.filename,
+                            'type': a.content_type,
+                            'size': a.size,
+                        }
+                        for a in m.attachments.all()
+                    ],
                 }
             )
     elif conversation.rfq_id:
@@ -412,6 +459,22 @@ def customer_card(conversation) -> dict:
     from user.crm import contact_payload
 
     card = {'name': customer_name(conversation), 'inCrm': False, 'contact': None, 'opportunities': []}
+    if conversation.kind == Kind.EMAIL:
+        # The address is the one this person wrote from, to this supplier's own mailbox.
+        card['name'] = customer_name(conversation)
+        card['requestContact'] = {
+            'name': conversation.contact_name,
+            'company': '',
+            'email': conversation.contact_address,
+            'phone': '',
+        }
+        known = CrmContact.objects.filter(
+            supplier_id=conversation.supplier_id,
+            email__iexact=conversation.contact_address,
+            is_archived=False,
+        ).first()
+        if known:
+            card['inCrm'] = True
     if conversation.buyer_id:
         contact = (
             CrmContact.objects.filter(
@@ -446,11 +509,18 @@ def customer_card(conversation) -> dict:
 
 
 def can_reply(conversation) -> bool:
+    if conversation.kind == Kind.EMAIL:
+        account = conversation.channel_account
+        return bool(account and account.status == 'connected')
     return conversation.kind == Kind.DIRECT and conversation.buyer_id is not None
 
 
 @transaction.atomic
-def send_reply(conversation, user, content) -> Message:
+def send_reply(conversation, user, content):
+    if conversation.kind == Kind.EMAIL:
+        from crm.email_channel import send_email_reply
+
+        return send_email_reply(conversation, user, content)
     if not can_reply(conversation):
         raise ValidationError(
             {'error': 'Répondez à cette demande depuis la page « Demandes de devis ».'}

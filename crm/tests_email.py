@@ -1,0 +1,492 @@
+import imaplib
+import shutil
+import tempfile
+from email.message import EmailMessage
+from unittest import mock
+
+from cryptography.fernet import Fernet
+from django.test import TestCase, override_settings
+from django.urls import reverse
+
+from crm import email_channel
+from crm.models import (
+    ChannelAccount,
+    ChannelAttachment,
+    ChannelMessage,
+    Conversation,
+    InternalNote,
+    Notification,
+    SupplierMember,
+)
+from crm.tests import account, client_for
+from user.models import AuditLog, Supplier
+
+PRIVATE = tempfile.mkdtemp(prefix='crm_private_')
+KEY = Fernet.generate_key().decode()
+
+CONNECT = {
+    'address': 'ventes@boites.test',
+    'password': 'app-password-123',
+    'imapHost': 'imap.boites.test',
+    'smtpHost': 'smtp.boites.test',
+    'signature': 'Cordialement, Boîtes Co',
+}
+
+
+def mail(sender='client@exemple.test', subject='Devis cartons', body='Bonjour', msg_id='<a1@x>',
+         reply_to=None, references=None, name='Karim', attach=None, html=None, to='ventes@boites.test'):
+    m = EmailMessage()
+    m['From'] = f'{name} <{sender}>'
+    m['To'] = to
+    m['Subject'] = subject
+    m['Message-ID'] = msg_id
+    m['Date'] = 'Mon, 14 Dec 2026 10:00:00 +0000'
+    if reply_to:
+        m['In-Reply-To'] = reply_to
+    if references:
+        m['References'] = references
+    if html:
+        m.set_content('x')
+        m.clear_content()
+        m.set_content(html, subtype='html')
+    else:
+        m.set_content(body)
+    for filename, ctype, data in attach or []:
+        main, sub = ctype.split('/')
+        m.add_attachment(data, maintype=main, subtype=sub, filename=filename)
+    return m.as_bytes()
+
+
+@override_settings(TOKEN_ENCRYPTION_KEY=KEY, CRM_PRIVATE_ROOT=PRIVATE, CRM_EMAIL_ALLOW_PRIVATE_HOSTS=True)
+class EmailBase(TestCase):
+    @classmethod
+    def tearDownClass(cls):
+        super().tearDownClass()
+        shutil.rmtree(PRIVATE, ignore_errors=True)
+
+    def setUp(self):
+        self.supplier = Supplier.objects.create(company_name='Boîtes Co', email='b@s.test')
+        self.other = Supplier.objects.create(company_name='Sacs Co', email='s@s.test')
+        self.boss = account('chef', supplier=self.supplier, first_name='Chef')
+        self.rival = account('rival', supplier=self.other)
+        self.rep = account('vendeur', first_name='Vendeur')
+        self.rep2 = account('vendeur2', first_name='Autre')
+        for rep in (self.rep, self.rep2):
+            SupplierMember.objects.create(supplier=self.supplier, user=rep, role='commercial')
+
+    def connect(self, **extra):
+        with mock.patch.object(email_channel, '_imap_connect'), mock.patch.object(
+            email_channel, '_smtp_check'
+        ):
+            return client_for(self.boss).post(
+                reverse('crm_inbox_accounts'), {**CONNECT, **extra}, format='json'
+            )
+
+    def mailbox(self, **extra):
+        self.assertEqual(self.connect(**extra).status_code, 201)
+        return ChannelAccount.objects.get(supplier=self.supplier)
+
+    def receive(self, acct, **kw):
+        return email_channel.ingest(acct, mail(**kw))
+
+
+class ConnectTests(EmailBase):
+    def test_the_password_is_encrypted_and_never_returned(self):
+        response = self.connect()
+        self.assertEqual(response.status_code, 201)
+        self.assertNotIn('password', str(response.data).lower())
+        acct = ChannelAccount.objects.get()
+        self.assertNotIn('app-password-123', acct.password_enc)
+        self.assertEqual(email_channel.password_of(acct), 'app-password-123')
+        listing = client_for(self.boss).get(reverse('crm_inbox_accounts'))
+        self.assertNotIn('app-password-123', str(listing.data))
+        self.assertNotIn(acct.password_enc, str(listing.data))
+        self.assertTrue(AuditLog.objects.filter(action='inbox.channel_connect').exists())
+
+    def test_only_a_manager_connects_or_lists_mailboxes(self):
+        for call in (
+            lambda c: c.post(reverse('crm_inbox_accounts'), CONNECT, format='json'),
+            lambda c: c.get(reverse('crm_inbox_accounts')),
+        ):
+            self.assertEqual(call(client_for(self.rep)).status_code, 403)
+
+    def test_a_refused_login_saves_nothing_and_leaks_nothing(self):
+        with mock.patch.object(
+            email_channel, '_imap_connect', side_effect=imaplib.IMAP4.error('AUTHENTICATIONFAILED app-password-123')
+        ):
+            response = client_for(self.boss).post(reverse('crm_inbox_accounts'), CONNECT, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertNotIn('app-password-123', str(response.data))
+        self.assertIn('Identifiants refusés', response.data['error'])
+        self.assertFalse(ChannelAccount.objects.exists())
+
+    def test_without_the_server_key_nothing_is_stored(self):
+        with override_settings(TOKEN_ENCRYPTION_KEY=''), mock.patch.dict('os.environ', {'TOKEN_ENCRYPTION_KEY': ''}):
+            response = self.connect()
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(ChannelAccount.objects.exists())
+
+    @override_settings(CRM_EMAIL_ALLOW_PRIVATE_HOSTS=False)
+    def test_servers_inside_our_network_are_refused(self):
+        for host in ('localhost', '127.0.0.1', '10.0.0.5', '169.254.169.254', 'a b'):
+            response = self.connect(imapHost=host)
+            self.assertEqual(response.status_code, 400, host)
+        self.assertFalse(ChannelAccount.objects.exists())
+
+    def test_disconnecting_forgets_the_password_and_keeps_the_conversations(self):
+        acct = self.mailbox()
+        self.receive(acct)
+        response = client_for(self.boss).delete(reverse('crm_inbox_account', args=[acct.pk]))
+        self.assertEqual(response.status_code, 204)
+        acct.refresh_from_db()
+        self.assertEqual(acct.status, 'disabled')
+        self.assertEqual(acct.password_enc, '')
+        self.assertEqual(Conversation.objects.filter(channel='email').count(), 1)
+        self.assertTrue(AuditLog.objects.filter(action='inbox.channel_disconnect').exists())
+
+    def test_another_supplier_cannot_touch_a_mailbox(self):
+        acct = self.mailbox()
+        client = client_for(self.rival)
+        self.assertEqual(client.delete(reverse('crm_inbox_account', args=[acct.pk])).status_code, 404)
+        self.assertEqual(client.post(reverse('crm_inbox_account_sync', args=[acct.pk])).status_code, 404)
+
+    def test_the_connections_screen_tells_the_truth(self):
+        before = client_for(self.boss).get(reverse('crm_inbox_channels')).data['results']
+        self.assertEqual([r['status'] for r in before if r['channel'] == 'email'], ['not_connected'])
+        acct = self.mailbox()
+        rows = [r for r in client_for(self.boss).get(reverse('crm_inbox_channels')).data['results'] if r['channel'] == 'email']
+        self.assertEqual(rows[0]['status'], 'connected')
+        acct.status = 'error'
+        acct.last_error = 'Le serveur ne répond pas.'
+        acct.save()
+        rows = [r for r in client_for(self.boss).get(reverse('crm_inbox_channels')).data['results'] if r['channel'] == 'email']
+        self.assertEqual(rows[0]['status'], 'error')
+        rep_rows = [r for r in client_for(self.rep).get(reverse('crm_inbox_channels')).data['results'] if r['channel'] == 'email']
+        self.assertEqual(rep_rows[0]['status'], 'not_connected')
+
+
+class ThreadingTests(EmailBase):
+    def test_a_reply_joins_its_thread_by_headers(self):
+        acct = self.mailbox()
+        self.receive(acct, msg_id='<a1@x>')
+        self.receive(acct, subject='Tout autre objet', msg_id='<a2@x>', reply_to='<a1@x>')
+        self.receive(acct, subject='Encore autre', msg_id='<a3@x>', references='<zz@x> <a1@x>')
+        self.assertEqual(Conversation.objects.count(), 1)
+        self.assertEqual(ChannelMessage.objects.count(), 3)
+
+    def test_the_same_subject_from_someone_else_is_never_merged(self):
+        acct = self.mailbox()
+        self.receive(acct, msg_id='<a1@x>')
+        self.receive(acct, sender='autre@exemple.test', msg_id='<b1@x>')
+        self.assertEqual(Conversation.objects.count(), 2)
+
+    def test_same_person_same_subject_without_headers_joins_as_a_fallback(self):
+        acct = self.mailbox()
+        self.receive(acct, msg_id='<a1@x>')
+        self.receive(acct, subject='RE: Devis cartons', msg_id='<a2@x>')
+        self.assertEqual(Conversation.objects.count(), 1)
+        self.receive(acct, subject='Autre sujet', msg_id='<a3@x>')
+        self.assertEqual(Conversation.objects.count(), 2)
+
+    def test_the_same_e_mail_twice_is_stored_once(self):
+        acct = self.mailbox()
+        self.assertIsNotNone(self.receive(acct))
+        self.assertIsNone(self.receive(acct))
+        self.assertEqual(ChannelMessage.objects.count(), 1)
+
+    def test_our_own_copies_are_not_customer_messages(self):
+        acct = self.mailbox()
+        self.assertIsNone(self.receive(acct, sender='ventes@boites.test'))
+        self.assertFalse(Conversation.objects.exists())
+
+    def test_html_only_mail_is_shown_as_text(self):
+        acct = self.mailbox()
+        self.receive(acct, html='<p>Bonjour <b>vous</b><script>alert(1)</script></p>')
+        body = ChannelMessage.objects.get().body
+        self.assertIn('Bonjour', body)
+        self.assertNotIn('<p>', body)
+
+    def test_a_mailbox_owned_by_a_representative_assigns_to_them(self):
+        acct = self.mailbox(ownerUserId=self.rep.pk)
+        self.receive(acct)
+        self.assertEqual(Conversation.objects.get().assigned_to, self.rep)
+        self.assertEqual(client_for(self.rep).get(reverse('crm_inbox')).data['results'][0]['channel'], 'email')
+        self.assertEqual(client_for(self.rep2).get(reverse('crm_inbox')).data['results'], [])
+
+    def test_a_reply_reopens_a_resolved_conversation(self):
+        acct = self.mailbox()
+        self.receive(acct, msg_id='<a1@x>')
+        Conversation.objects.update(status='resolved')
+        self.receive(acct, msg_id='<a2@x>', reply_to='<a1@x>')
+        self.assertEqual(Conversation.objects.get().status, 'open')
+
+
+class AttachmentTests(EmailBase):
+    def test_allowed_files_are_stored_privately_and_others_are_dropped(self):
+        acct = self.mailbox()
+        self.receive(
+            acct,
+            attach=[
+                ('../../devis final.pdf', 'application/pdf', b'%PDF-1.4 test'),
+                ('virus.exe', 'application/x-msdownload', b'MZ'),
+                ('page.html', 'text/html', b'<script>1</script>'),
+            ],
+        )
+        names = list(ChannelAttachment.objects.values_list('filename', flat=True))
+        self.assertEqual(len(names), 1)
+        self.assertNotIn('/', names[0])
+        self.assertNotIn('..', names[0])
+
+    def test_download_is_checked_against_the_conversation(self):
+        acct = self.mailbox(ownerUserId=self.rep.pk)
+        self.receive(acct, attach=[('devis.pdf', 'application/pdf', b'%PDF-1.4 test')])
+        att = ChannelAttachment.objects.get()
+        url = reverse('crm_inbox_attachment', args=[att.pk])
+        ok = client_for(self.rep).get(url)
+        self.assertEqual(ok.status_code, 200)
+        self.assertEqual(ok['X-Content-Type-Options'], 'nosniff')
+        self.assertIn('attachment', ok['Content-Disposition'])
+        self.assertEqual(b''.join(ok.streaming_content), b'%PDF-1.4 test')
+        self.assertEqual(client_for(self.boss).get(url).status_code, 200)
+        self.assertEqual(client_for(self.rep2).get(url).status_code, 404)
+        self.assertEqual(client_for(self.rival).get(url).status_code, 404)
+        with self.assertRaises(ValueError):
+            att.file.url
+
+
+class SyncTests(EmailBase):
+    def test_first_sync_is_silent_then_new_mail_alerts_the_team(self):
+        acct = self.mailbox()
+        with mock.patch.object(email_channel, 'fetch_new', return_value=(7, [(5, mail(msg_id='<a1@x>'))])):
+            self.assertEqual(email_channel.sync_account(acct), 1)
+        self.assertFalse(Notification.objects.exists())
+        acct.refresh_from_db()
+        self.assertEqual((acct.last_uid, acct.uidvalidity, acct.status), (5, 7, 'connected'))
+        with mock.patch.object(
+            email_channel, 'fetch_new', return_value=(7, [(6, mail(sender='b@exemple.test', msg_id='<b1@x>'))])
+        ):
+            email_channel.sync_account(acct)
+        self.assertEqual(Notification.objects.filter(recipient=self.boss, kind='new_message').count(), 1)
+
+    def test_a_failing_server_is_shown_once_and_recovers(self):
+        acct = self.mailbox()
+        with mock.patch.object(email_channel, 'fetch_new', side_effect=TimeoutError('x app-password-123')):
+            email_channel.sync_account(acct)
+            email_channel.sync_account(acct)
+        acct.refresh_from_db()
+        self.assertEqual(acct.status, 'error')
+        self.assertNotIn('app-password-123', acct.last_error)
+        self.assertEqual(Notification.objects.filter(kind='sync_failed').count(), 1)
+        with mock.patch.object(email_channel, 'fetch_new', return_value=(1, [])):
+            email_channel.sync_account(acct)
+        acct.refresh_from_db()
+        self.assertEqual((acct.status, acct.last_error), ('connected', ''))
+
+    def test_one_broken_e_mail_does_not_block_the_next(self):
+        acct = self.mailbox()
+        found = [(1, b'\xff\xfe not a mail'), (2, mail(msg_id='<ok@x>'))]
+        with mock.patch.object(email_channel, 'fetch_new', return_value=(1, found)):
+            email_channel.sync_account(acct)
+        self.assertTrue(ChannelMessage.objects.filter(message_id='<ok@x>').exists())
+
+    def test_the_imap_reader_asks_only_for_new_mail(self):
+        acct = self.mailbox()
+        acct.last_uid, acct.uidvalidity = 10, 3
+        raw = mail(msg_id='<imap@x>')
+
+        class FakeImap:
+            calls = []
+
+            def login(self, *a):
+                return 'OK', []
+
+            def select(self, box, readonly=False):
+                assert readonly and box == 'INBOX'
+                return 'OK', [b'1']
+
+            def response(self, name):
+                return name, [b'3']
+
+            def uid(self, command, *args):
+                FakeImap.calls.append((command, args))
+                if command == 'SEARCH':
+                    return 'OK', [b'9 10 11 12']
+                return 'OK', [(b'1 (UID 11)', raw), b')']
+
+            def logout(self):
+                return 'BYE', []
+
+        with mock.patch.object(email_channel, '_imap_connect', return_value=FakeImap()):
+            validity, found = email_channel.fetch_new(acct, 'x')
+        self.assertEqual(validity, 3)
+        self.assertEqual([uid for uid, _ in found], [11, 12])
+        self.assertEqual(FakeImap.calls[0], ('SEARCH', (None, 'UID', '11:*')))
+        self.assertIn('BODY.PEEK', FakeImap.calls[1][1][1])
+
+    def test_a_changed_uidvalidity_restarts_from_the_recent_mail(self):
+        acct = self.mailbox()
+        acct.last_uid, acct.uidvalidity = 500, 1
+
+        class FakeImap:
+            def select(self, *a, **k):
+                return 'OK', [b'1']
+
+            def response(self, name):
+                return name, [b'2']
+
+            def uid(self, command, *args):
+                self.search = args
+                return 'OK', [b'']
+
+            def logout(self):
+                pass
+
+        fake = FakeImap()
+        with mock.patch.object(email_channel, '_imap_connect', return_value=fake):
+            email_channel.fetch_new(acct, 'x')
+        self.assertEqual(fake.search[1], 'SINCE')
+
+
+class SendTests(EmailBase):
+    def open_thread(self):
+        acct = self.mailbox()
+        self.receive(acct, msg_id='<a1@x>', references='<root@x>')
+        return Conversation.objects.get()
+
+    def test_a_reply_keeps_the_thread_and_adds_the_signature(self):
+        conversation = self.open_thread()
+        with mock.patch.object(email_channel, 'smtp_send') as send:
+            response = client_for(self.boss).post(
+                reverse('crm_inbox_reply', args=[conversation.pk]), {'content': 'Voici le devis.'}, format='json'
+            )
+        self.assertEqual(response.status_code, 201)
+        sent = send.call_args.args[2]
+        self.assertEqual(sent['To'], 'client@exemple.test')
+        self.assertEqual(sent['Subject'], 'Re: Devis cartons')
+        self.assertEqual(sent['In-Reply-To'], '<a1@x>')
+        self.assertEqual(sent['References'], '<root@x> <a1@x>')
+        self.assertIn('ventes@boites.test', sent['From'])
+        text = sent.get_content()
+        self.assertIn('Voici le devis.', text)
+        self.assertIn('Cordialement, Boîtes Co', text)
+        conversation.refresh_from_db()
+        self.assertEqual(conversation.status, 'pending')
+        out = ChannelMessage.objects.get(direction='out')
+        entries = response.data['entries']
+        self.assertEqual([e['direction'] for e in entries if e['type'] == 'message'], ['inbound', 'outbound'])
+        self.assertEqual(out.sent_by, self.boss)
+
+    def test_a_failed_send_stores_nothing_and_says_so(self):
+        conversation = self.open_thread()
+        with mock.patch.object(email_channel, 'smtp_send', side_effect=OSError('boom app-password-123')):
+            response = client_for(self.boss).post(
+                reverse('crm_inbox_reply', args=[conversation.pk]), {'content': 'Bonjour'}, format='json'
+            )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('n’a pas été envoyé', response.data['error'])
+        self.assertNotIn('app-password-123', str(response.data))
+        self.assertFalse(ChannelMessage.objects.filter(direction='out').exists())
+        conversation.refresh_from_db()
+        self.assertEqual(conversation.status, 'open')
+
+    def test_a_disconnected_mailbox_cannot_send(self):
+        conversation = self.open_thread()
+        email_channel.disconnect_account(conversation.channel_account)
+        with mock.patch.object(email_channel, 'smtp_send') as send:
+            response = client_for(self.boss).post(
+                reverse('crm_inbox_reply', args=[conversation.pk]), {'content': 'Bonjour'}, format='json'
+            )
+        self.assertEqual(response.status_code, 400)
+        send.assert_not_called()
+        detail = client_for(self.boss).get(reverse('crm_inbox_detail', args=[conversation.pk]))
+        self.assertFalse(detail.data['canReply'])
+
+    def test_headers_cannot_be_injected_through_names_or_subjects(self):
+        acct = self.mailbox()
+        raw = mail(msg_id='<inj@x>').replace(
+            b'Subject: Devis cartons', b'Subject: =?utf-8?q?Devis=0D=0ABcc=3A_espion=40x.test?='
+        )
+        email_channel.ingest(acct, raw)
+        conversation = Conversation.objects.get()
+        self.assertNotIn('\n', conversation.subject)
+        self.boss.first_name = 'Chef\r\nBcc: espion@x.test'
+        self.boss.save()
+        with mock.patch.object(email_channel, 'smtp_send') as send:
+            client_for(self.boss).post(
+                reverse('crm_inbox_reply', args=[conversation.pk]), {'content': 'Ok'}, format='json'
+            )
+        sent = send.call_args.args[2]
+        self.assertIsNone(sent['Bcc'])
+        self.assertEqual(len(sent.get_all('From')), 1)
+
+    def test_internal_notes_never_reach_the_customer(self):
+        conversation = self.open_thread()
+        client_for(self.boss).post(
+            reverse('crm_inbox_notes', args=[conversation.pk]), {'body': 'NOTE-SECRETE', 'mentions': []}, format='json'
+        )
+        with mock.patch.object(email_channel, 'smtp_send') as send:
+            client_for(self.boss).post(
+                reverse('crm_inbox_reply', args=[conversation.pk]), {'content': 'Bonjour'}, format='json'
+            )
+        sent = send.call_args.args[2]
+        self.assertNotIn('NOTE-SECRETE', sent.as_string())
+        self.assertEqual(InternalNote.objects.count(), 1)
+        self.assertFalse(ChannelMessage.objects.filter(body__contains='NOTE-SECRETE').exists())
+
+    def test_a_representative_replies_only_on_their_conversation(self):
+        conversation = self.open_thread()
+        with mock.patch.object(email_channel, 'smtp_send') as send:
+            denied = client_for(self.rep).post(
+                reverse('crm_inbox_reply', args=[conversation.pk]), {'content': 'x'}, format='json'
+            )
+            self.assertEqual(denied.status_code, 404)
+            send.assert_not_called()
+            conversation.assigned_to = self.rep
+            conversation.save()
+            allowed = client_for(self.rep).post(
+                reverse('crm_inbox_reply', args=[conversation.pk]), {'content': 'x'}, format='json'
+            )
+        self.assertEqual(allowed.status_code, 201)
+
+
+class InboxIntegrationTests(EmailBase):
+    def test_email_shows_in_the_inbox_with_unread_and_read_on_open(self):
+        acct = self.mailbox()
+        self.receive(acct, body='Bonjour, un devis svp')
+        listing = client_for(self.boss).get(reverse('crm_inbox')).data
+        row = listing['results'][0]
+        self.assertEqual((row['channel'], row['kind'], row['unread']), ('email', 'email', 1))
+        self.assertEqual(row['title'], 'Devis cartons')
+        self.assertEqual(row['customer'], 'Karim')
+        self.assertIn('devis svp', row['preview'])
+        detail = client_for(self.boss).get(reverse('crm_inbox_detail', args=[row['id']])).data
+        self.assertTrue(detail['canReply'])
+        self.assertEqual(client_for(self.boss).get(reverse('crm_inbox')).data['unreadTotal'], 0)
+        found = client_for(self.boss).get(reverse('crm_inbox'), {'search': 'cartons'}).data['results']
+        self.assertEqual(len(found), 1)
+        by_address = client_for(self.boss).get(reverse('crm_inbox'), {'search': 'exemple.test'}).data['results']
+        self.assertEqual(by_address, [])
+
+    def test_another_supplier_sees_none_of_it(self):
+        acct = self.mailbox()
+        self.receive(acct)
+        conversation = Conversation.objects.get()
+        self.assertEqual(client_for(self.rival).get(reverse('crm_inbox')).data['results'], [])
+        self.assertEqual(client_for(self.rival).get(reverse('crm_inbox_detail', args=[conversation.pk])).status_code, 404)
+        self.assertEqual(
+            client_for(self.rival).post(reverse('crm_inbox_reply', args=[conversation.pk]), {'content': 'x'}, format='json').status_code,
+            404,
+        )
+
+    def test_the_sync_command_reads_every_connected_mailbox(self):
+        from django.core.management import call_command
+
+        acct = self.mailbox()
+        disabled = ChannelAccount.objects.create(
+            supplier=self.other, address='x@sacs.test', username='x', imap_host='i', smtp_host='s', status='disabled'
+        )
+        with mock.patch.object(email_channel, 'fetch_new', return_value=(1, [(1, mail())])) as fetch:
+            call_command('crm_email_sync')
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(ChannelMessage.objects.count(), 1)
+        self.assertIsNone(disabled.last_sync_at)

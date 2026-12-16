@@ -21,6 +21,18 @@ urlpatterns = [
     path('inbox/<int:pk>/reply/', inbox_api.InboxReplyView.as_view(), name='crm_inbox_reply'),
     path('inbox/<int:pk>/assign/', inbox_api.InboxAssignView.as_view(), name='crm_inbox_assign'),
     path('inbox/<int:pk>/notes/', inbox_api.InboxNoteView.as_view(), name='crm_inbox_notes'),
+    path('inbox/accounts/', inbox_api.AccountListView.as_view(), name='crm_inbox_accounts'),
+    path('inbox/accounts/<int:pk>/', inbox_api.AccountDetailView.as_view(), name='crm_inbox_account'),
+    path(
+        'inbox/accounts/<int:pk>/sync/',
+        inbox_api.AccountSyncView.as_view(),
+        name='crm_inbox_account_sync',
+    ),
+    path(
+        'inbox/attachments/<int:pk>/',
+        inbox_api.AttachmentDownloadView.as_view(),
+        name='crm_inbox_attachment',
+    ),
     path('notifications/', inbox_api.NotificationListView.as_view(), name='crm_notifications'),
     path('invitations/lookup/', api.InvitationLookupView.as_view(), name='crm_invitation_lookup'),
     path('invitations/accept/', api.InvitationAcceptView.as_view(), name='crm_invitation_accept'),

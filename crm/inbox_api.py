@@ -1,15 +1,18 @@
 """Inbox routes, mounted under /api/crm/v2/inbox/."""
 
 from django.db.models import Count, Q
+from django.http import FileResponse
 from django.utils import timezone
 from rest_framework import status
+from rest_framework.exceptions import NotFound
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from crm import inbox
+from crm import email_channel, inbox
 from crm.access import IsManager, IsMember
-from crm.models import Conversation, Notification, Role
+from crm.models import ChannelAccount, ChannelAttachment, Conversation, Notification, Role
+from user import rbac
 
 PAGE = 100
 
@@ -97,9 +100,12 @@ class InboxListView(APIView):
                 | Q(rfq__name__icontains=search)
                 | Q(rfq__message__icontains=search)
                 | Q(kind=Conversation.Kind.DIRECT, buyer_id__in=by_text)
+                | Q(subject__icontains=search)
+                | Q(contact_name__icontains=search)
+                | Q(channel_messages__body__icontains=search)
             )
 
-        rows = list(queryset[:PAGE])
+        rows = list(queryset.distinct()[:PAGE])
         unread = inbox.unread_counts(rows) if rows else {}
         results = [_summary(c, unread[c.pk]) for c in rows]
         if params.get('unread') == '1':
@@ -149,7 +155,8 @@ class InboxReplyView(APIView):
             )
         inbox.send_reply(conversation, request.user, content)
         conversation.refresh_from_db()
-        inbox.refresh_direct(conversation)
+        if conversation.kind == Conversation.Kind.DIRECT:
+            inbox.refresh_direct(conversation)
         return Response(_detail(conversation, member, request), status=status.HTTP_201_CREATED)
 
 
@@ -246,18 +253,160 @@ class ChannelListView(APIView):
 
     CHANNELS = [
         ('paknomik', 'Paknomik', 'connected', 'Messages et demandes de devis de la plateforme.'),
-        ('email', 'E-mail', 'not_connected', 'Pas encore disponible : prochaine étape.'),
         ('whatsapp', 'WhatsApp', 'not_connected', 'Pas encore disponible : demande une validation de Meta.'),
         ('messenger', 'Messenger', 'not_connected', 'Pas encore disponible : demande une validation de Meta.'),
         ('instagram', 'Instagram', 'not_connected', 'Pas encore disponible : demande une validation de Meta.'),
     ]
 
     def get(self, request):
-        return Response(
-            {
-                'results': [
-                    {'channel': c, 'label': label, 'status': state, 'detail': detail}
-                    for c, label, state, detail in self.CHANNELS
-                ]
-            }
+        rows = [
+            {'channel': c, 'label': label, 'status': state, 'detail': detail}
+            for c, label, state, detail in self.CHANNELS
+        ]
+        accounts = ChannelAccount.objects.filter(supplier=request.crm_member.supplier).exclude(
+            status=ChannelAccount.Status.DISABLED
         )
+        if request.crm_member.role != Role.MANAGER:
+            accounts = accounts.none()
+        email = [
+            {
+                'channel': 'email',
+                'label': f'E-mail : {a.address}',
+                'status': a.status,
+                'detail': a.last_error or 'Boîte reliée en lecture (IMAP) et en envoi (SMTP).',
+                'accountId': a.pk,
+                'lastSyncAt': a.last_sync_at,
+            }
+            for a in accounts
+        ]
+        if not email:
+            email = [
+                {
+                    'channel': 'email',
+                    'label': 'E-mail',
+                    'status': 'not_connected',
+                    'detail': 'Aucune boîte e-mail connectée.',
+                }
+            ]
+        rows[1:1] = email
+        return Response({'results': rows})
+
+
+def _account_payload(account) -> dict:
+    # No password, encrypted or not, ever leaves the server.
+    return {
+        'id': account.pk,
+        'address': account.address,
+        'label': account.label,
+        'username': account.username,
+        'imapHost': account.imap_host,
+        'imapPort': account.imap_port,
+        'smtpHost': account.smtp_host,
+        'smtpPort': account.smtp_port,
+        'smtpSecurity': account.smtp_security,
+        'signature': account.signature,
+        'ownerUserId': account.owner_id,
+        'status': account.status,
+        'lastSyncAt': account.last_sync_at,
+        'lastError': account.last_error,
+    }
+
+
+class AccountListView(APIView):
+    permission_classes = [IsAuthenticated, IsManager]
+
+    def get(self, request):
+        rows = ChannelAccount.objects.filter(supplier=request.crm_member.supplier).exclude(
+            status=ChannelAccount.Status.DISABLED
+        )
+        return Response({'results': [_account_payload(a) for a in rows]})
+
+    def post(self, request):
+        member = request.crm_member
+        owner = None
+        owner_id = request.data.get('ownerUserId')
+        if owner_id not in (None, ''):
+            users, _ = inbox.team_users(member.supplier)
+            owner = users.filter(pk=owner_id).first() if str(owner_id).isdigit() else None
+            if owner is None:
+                return Response(
+                    {'error': 'Ce membre ne fait pas partie de votre équipe.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+        account = email_channel.connect_account(member.supplier, request.data, owner=owner)
+        rbac.log_audit(
+            request.user,
+            'inbox.channel_connect',
+            entity_type='crm.ChannelAccount',
+            entity_id=account.pk,
+            new_value={'address': account.address, 'channel': 'email'},
+            request=request,
+        )
+        return Response(_account_payload(account), status=status.HTTP_201_CREATED)
+
+
+def _own_account(request, pk) -> ChannelAccount:
+    account = ChannelAccount.objects.filter(supplier=request.crm_member.supplier, pk=pk).first()
+    if account is None:
+        raise NotFound()
+    return account
+
+
+class AccountDetailView(APIView):
+    permission_classes = [IsAuthenticated, IsManager]
+
+    def patch(self, request, pk):
+        account = _own_account(request, pk)
+        if 'signature' in request.data:
+            account.signature = (request.data.get('signature') or '')[:1000]
+        if 'label' in request.data:
+            account.label = email_channel.clean_header(request.data.get('label'), 80)
+        account.save(update_fields=['signature', 'label', 'updated_at'])
+        return Response(_account_payload(account))
+
+    def delete(self, request, pk):
+        account = _own_account(request, pk)
+        email_channel.disconnect_account(account)
+        rbac.log_audit(
+            request.user,
+            'inbox.channel_disconnect',
+            entity_type='crm.ChannelAccount',
+            entity_id=account.pk,
+            old_value={'address': account.address, 'channel': 'email'},
+            request=request,
+        )
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class AccountSyncView(APIView):
+    permission_classes = [IsAuthenticated, IsManager]
+
+    def post(self, request, pk):
+        account = _own_account(request, pk)
+        stored = email_channel.sync_account(account)
+        account.refresh_from_db()
+        return Response({'stored': stored, 'account': _account_payload(account)})
+
+
+class AttachmentDownloadView(APIView):
+    """Private download: only someone who can open the conversation gets the file."""
+
+    permission_classes = [IsAuthenticated, IsMember]
+
+    def get(self, request, pk):
+        attachment = ChannelAttachment.objects.filter(
+            pk=pk, message__conversation__supplier=request.crm_member.supplier
+        ).select_related('message__conversation').first()
+        if attachment is None:
+            raise NotFound()
+        inbox.get_conversation(request.crm_member, attachment.message.conversation_id)
+        try:
+            handle = attachment.file.open('rb')
+        except FileNotFoundError:
+            raise NotFound()
+        kind = attachment.content_type if attachment.content_type in email_channel.INLINE_IMAGES else 'application/octet-stream'
+        response = FileResponse(handle, content_type=kind, as_attachment=kind == 'application/octet-stream', filename=attachment.filename)
+        response['X-Content-Type-Options'] = 'nosniff'
+        response['Content-Security-Policy'] = "default-src 'none'; sandbox"
+        response['Cache-Control'] = 'private, no-store'
+        return response
