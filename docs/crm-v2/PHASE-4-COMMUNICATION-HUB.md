@@ -177,9 +177,9 @@ Construit, testé avec de faux serveurs, **jamais essayé avec une vraie boîte*
 |---|---|
 | `ChannelAccount` : boîte e-mail d'un fournisseur (lecture IMAP, envoi SMTP), mot de passe d'application chiffré (Fernet, clé `TOKEN_ENCRYPTION_KEY`), jamais renvoyé par une route | Fait |
 | Connexion : les deux serveurs doivent accepter les identifiants, sinon rien n'est enregistré ; message d'erreur sans mot de passe | Fait |
-| **Connexion simplifiée** : le fournisseur ne saisit que l'adresse et le mot de passe. Serveurs trouvés par : table de fournisseurs connus (Gmail, Outlook/Hotmail, Yahoo, Zoho, iCloud, SpaceMail) → fichier de configuration publié par le domaine (`autoconfig.<domaine>`, `/.well-known/autoconfig`) → base Thunderbird (`autoconfig.thunderbird.net`, seul le nom de domaine lui est envoyé) → noms probables (`imap.`, `smtp.`, `mail.` + domaine). Chaque serveur passe par le contrôle des adresses internes ; un « mot de passe refusé » arrête la recherche (pas d'essais répétés) | Fait, testé avec de faux serveurs |
+| **Connexion simplifiée** : le fournisseur ne saisit que l'adresse et le mot de passe. Serveurs trouvés par : table de fournisseurs connus (Gmail, Outlook/Hotmail, Yahoo, Zoho, iCloud, SpaceMail) → fichier de configuration publié par le domaine (`autoconfig.<domaine>`, `/.well-known/autoconfig`) → base Thunderbird (`autoconfig.thunderbird.net`, seul le nom de domaine lui est envoyé) → **enregistrements MX du domaine** (Google Workspace, Microsoft 365, OVH, Zoho, Namecheap Private Email, Yahoo : bibliothèque `dnspython`, délai de 3 secondes, résultat gardé en mémoire une heure) → noms probables (`imap.`, `smtp.`, `mail.` + domaine). Chaque serveur passe par le contrôle des adresses internes ; un « mot de passe refusé » arrête la recherche (pas d'essais répétés) | Fait, testé avec de faux serveurs |
 | Réglages avancés (serveurs, ports, sécurité, identifiant) : repliés, utilisés seulement si la détection échoue (message : « Ouvrez les Réglages avancés… ») ou s'ils sont remplis | Fait |
-| Aide en français pour obtenir le mot de passe d'application selon l'adresse saisie, avec lien direct (Gmail, Outlook, Yahoo, Zoho, iCloud ; texte générique sinon). Route `inbox/accounts/detect/`, sans accès réseau | Fait |
+| Aide en français pour obtenir le mot de passe d'application selon l'adresse saisie, avec lien direct (Gmail, Outlook, Yahoo, Zoho, iCloud ; texte générique sinon). Route `inbox/accounts/detect/` (table, puis une recherche MX courte et mise en mémoire) | Fait |
 | Vocabulaire : « Lire vos messages », « Envoyer vos réponses », « Adresse ou mot de passe refusé » ; plus de IMAP/SMTP dans l'interface | Fait |
 | Refus des serveurs internes (localhost, réseaux privés, métadonnées cloud) contre les requêtes vers notre propre réseau | Fait (contrôle à la connexion et à chaque utilisation) |
 | Lecture : commande `crm_email_sync` (boîte de réception, lecture seule `BODY.PEEK`, 30 jours à la première lecture, 50 messages par passage, reprise après changement d'UIDVALIDITY) | Fait, **non planifiée** |
@@ -204,10 +204,13 @@ Routes : `inbox/accounts/` (GET, POST), `inbox/accounts/<id>/` (PATCH, DELETE), 
   publier le lot B oblige à publier ce travail avec lui (le lot B est dans les mêmes fichiers).
 
 **Limites de la connexion simplifiée**
-- Les domaines personnalisés hébergés chez Google, Microsoft ou OVH ne sont reconnus que si le domaine publie son
-  autoconfig, ou s'il figure dans la base Thunderbird. La détection par enregistrement MX (qui les reconnaîtrait
-  tous) demande la bibliothèque `dnspython` : **non ajoutée** (installation refusée dans cette session, à
-  décider). Sinon : Réglages avancés.
+- La détection par MX est construite et testée **avec un DNS simulé**, jamais avec un vrai DNS : `dnspython==2.7.0` est
+  ajoutée à `requirements.txt` mais **n'est pas installée sur cet ordinateur** (l'installation locale n'a pas été
+  faite). Sur Railway elle s'installe au prochain déploiement. Sans la bibliothèque, ou si le DNS échoue, la
+  détection passe simplement à l'étape suivante (noms probables, puis Réglages avancés).
+- Un MX qui ne correspond à aucun fournisseur connu (hébergeur local, serveur propre) donne les Réglages avancés.
+  OVH : réglages « MX Plan » (`ssl0.ovh.net`) ; les offres OVH Exchange ou Pro utilisent d'autres serveurs
+  **(à confirmer)**.
 - Les adresses d'aide (pages de mots de passe d'application) et les serveurs de la table sont ceux connus au moment
   de l'écriture : à vérifier une fois avec chaque fournisseur. Outlook/Microsoft 365 professionnel désactive
   souvent ce type de connexion (décision de l'administrateur) : **à confirmer**. Gmail et Yahoo exigent un mot de

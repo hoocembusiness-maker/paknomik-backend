@@ -303,6 +303,116 @@ class SimpleConnectTests(EmailBase):
         self.assertEqual(ok['smtp'], [('smtp.x.dz', 587, 'starttls')])
 
 
+class MxDetectionTests(EmailBase):
+    """Who runs a domain's mail, judged by its MX records (the DNS is simulated)."""
+
+    def setUp(self):
+        super().setUp()
+        from django.core.cache import cache
+
+        cache.clear()
+        self.addCleanup(cache.clear)
+
+    def connect_with_mx(self, address, mx, **extra):
+        with mock.patch.object(email_providers, '_mx_lookup', return_value=mx), mock.patch.object(
+            email_providers, '_http_get', return_value=None
+        ), mock.patch.object(email_providers, '_resolves', return_value=False), mock.patch.object(
+            email_channel, '_imap_connect', extra.pop('imap', mock.MagicMock())
+        ) as imap, mock.patch.object(email_channel, '_smtp_check', mock.MagicMock()):
+            response = client_for(self.boss).post(
+                reverse('crm_inbox_accounts'), {'address': address, 'password': 'pw-1234'}, format='json'
+            )
+        return response, imap
+
+    def test_google_workspace_on_a_custom_domain(self):
+        response, _ = self.connect_with_mx('a@societe.dz', ['aspmx.l.google.com', 'alt1.aspmx.l.google.com'])
+        self.assertEqual(response.status_code, 201)
+        acct = ChannelAccount.objects.get()
+        self.assertEqual((acct.imap_host, acct.smtp_host), ('imap.gmail.com', 'smtp.gmail.com'))
+
+    def test_microsoft_365_ovh_and_zoho_eu(self):
+        cases = [
+            ('m@a.dz', ['a-dz.mail.protection.outlook.com'], 'outlook.office365.com', 'smtp.office365.com'),
+            ('o@b.dz', ['mx1.mail.ovh.net', 'mx2.mail.ovh.net'], 'ssl0.ovh.net', 'ssl0.ovh.net'),
+            ('z@c.dz', ['mx.zoho.eu'], 'imap.zoho.eu', 'smtp.zoho.eu'),
+            ('p@d.dz', ['mx1.privateemail.com'], 'mail.privateemail.com', 'mail.privateemail.com'),
+        ]
+        for address, mx, imap_host, smtp_host in cases:
+            ChannelAccount.objects.all().delete()
+            response, _ = self.connect_with_mx(address, mx)
+            self.assertEqual(response.status_code, 201, address)
+            acct = ChannelAccount.objects.get()
+            self.assertEqual((acct.imap_host, acct.smtp_host), (imap_host, smtp_host), address)
+
+    def test_an_unknown_mail_host_falls_back_to_the_guesses_then_the_advanced_settings(self):
+        response, imap = self.connect_with_mx('a@perso.dz', ['mx.hebergeur-inconnu.net'])
+        self.assertEqual(response.data['code'], 'needs_advanced')
+        imap.assert_not_called()
+
+    def test_what_the_domain_publishes_beats_the_mx_guess(self):
+        with mock.patch.object(email_providers, '_mx_lookup', return_value=['aspmx.l.google.com']), mock.patch.object(
+            email_providers, '_http_get', side_effect=[AUTOCONFIG]
+        ):
+            found = email_providers.candidates('a@societe.dz')
+        self.assertEqual(found['imap'][0][0], 'imap.societe.dz')
+
+    def test_a_wrong_password_on_an_mx_detected_domain_gets_that_provider_help(self):
+        imap = mock.MagicMock(side_effect=imaplib.IMAP4.error('AUTHENTICATIONFAILED'))
+        response, _ = self.connect_with_mx('a@societe.dz', ['aspmx.l.google.com'], imap=imap)
+        self.assertEqual(response.data['code'], 'bad_credentials')
+        self.assertEqual(response.data['help']['provider'], 'Gmail')
+
+    def test_the_help_route_recognises_such_a_domain(self):
+        with mock.patch.object(email_providers, '_mx_lookup', return_value=['aspmx.l.google.com']) as lookup:
+            url = reverse('crm_inbox_account_detect')
+            first = client_for(self.boss).get(url, {'address': 'a@societe.dz'}).data
+            client_for(self.boss).get(url, {'address': 'b@societe.dz'})
+        self.assertEqual(first['provider'], 'Gmail')
+        self.assertEqual(lookup.call_count, 1)
+
+    def test_a_missing_library_or_a_failing_dns_is_not_an_error(self):
+        import sys
+
+        with mock.patch.dict(sys.modules, {'dns': None, 'dns.resolver': None}):
+            self.assertEqual(email_providers._mx_lookup('societe.dz'), [])
+
+        class Boom:
+            class Resolver:
+                timeout = lifetime = None
+
+                def resolve(self, *a):
+                    raise TimeoutError('slow')
+
+        fake = mock.MagicMock(resolver=Boom)
+        with mock.patch.dict(sys.modules, {'dns': fake, 'dns.resolver': Boom}):
+            self.assertEqual(email_providers._mx_lookup('societe.dz'), [])
+
+    def test_the_lookup_is_short_and_keeps_the_best_server_first(self):
+        import sys
+
+        class Record:
+            def __init__(self, preference, exchange):
+                self.preference, self.exchange = preference, exchange
+
+        class Fake:
+            class Resolver:
+                timeout = lifetime = None
+                last = None
+
+                def __init__(self):
+                    Fake.Resolver.last = self
+
+                def resolve(self, domain, kind):
+                    assert (domain, kind) == ('societe.dz', 'MX')
+                    return [Record(20, 'b.google.com.'), Record(10, 'A.google.com.')]
+
+        fake = mock.MagicMock(resolver=Fake)
+        with mock.patch.dict(sys.modules, {'dns': fake, 'dns.resolver': Fake}):
+            hosts = email_providers._mx_lookup('societe.dz')
+        self.assertEqual(hosts, ['a.google.com', 'b.google.com'])
+        self.assertLessEqual(Fake.Resolver.last.lifetime, 3)
+
+
 class ThreadingTests(EmailBase):
     def test_a_reply_joins_its_thread_by_headers(self):
         acct = self.mailbox()

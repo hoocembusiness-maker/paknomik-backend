@@ -201,10 +201,10 @@ def _port(value, default):
     return port
 
 
-def _fail(message, code, address=''):
+def _fail(message, code, address='', provider_key=None):
     detail = {'error': message, 'code': code}
     if address:
-        detail['help'] = email_providers.help_for(address)
+        detail['help'] = email_providers.help_for(address, key=provider_key)
     return ValidationError(detail)
 
 
@@ -226,7 +226,7 @@ def _find_servers(account, password, found, manual):
                 unreachable += 1
                 continue
             if is_auth_failure(exc):
-                raise _fail(BAD_CREDENTIALS, 'bad_credentials', account.address)
+                raise _fail(BAD_CREDENTIALS, 'bad_credentials', account.address, found.get('provider_key'))
             if manual:
                 raise _fail(f'Lecture des messages : {friendly_error(exc)}', 'unreachable')
             unreachable += 1
@@ -249,7 +249,7 @@ def _find_servers(account, password, found, manual):
                     raise
                 continue
             if is_auth_failure(exc):
-                raise _fail(BAD_CREDENTIALS, 'bad_credentials', account.address)
+                raise _fail(BAD_CREDENTIALS, 'bad_credentials', account.address, found.get('provider_key'))
             if manual:
                 raise _fail(f'Envoi des réponses : {friendly_error(exc)}', 'unreachable')
     raise _fail(NOT_FOUND, 'needs_advanced')

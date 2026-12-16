@@ -109,6 +109,54 @@ PROVIDERS = {
     },
 }
 
+PROVIDERS['ovh'] = {
+    'name': 'OVH',
+    'domains': [],
+    'imap': [('ssl0.ovh.net', 993, True)],
+    'smtp': [('ssl0.ovh.net', 465, 'ssl')],
+    'help': {
+        'url': 'https://www.ovh.com/manager/',
+        'button': 'Ouvrir votre espace OVH',
+        'steps': [
+            'Utilisez le mot de passe de cette adresse e-mail (celui défini dans votre espace OVH).',
+            'Si vous l’avez oublié, vous pouvez le changer dans votre espace OVH, rubrique « E-mails ».',
+        ],
+    },
+}
+PROVIDERS['privateemail'] = {
+    'name': 'Namecheap Private Email',
+    'domains': [],
+    'imap': [('mail.privateemail.com', 993, True)],
+    'smtp': [('mail.privateemail.com', 465, 'ssl')],
+    'help': {
+        'url': '',
+        'button': '',
+        'steps': ['Utilisez le mot de passe de cette boîte e-mail.'],
+    },
+}
+
+#: What the mail servers of a domain are called → who runs them. Longest suffix wins.
+MX_SUFFIXES = {
+    'aspmx.l.google.com': 'gmail',
+    'googlemail.com': 'gmail',
+    'google.com': 'gmail',
+    'mail.protection.outlook.com': 'outlook',
+    'mx.ovh.net': 'ovh',
+    'mail.ovh.net': 'ovh',
+    'zoho.com': 'zoho',
+    'zoho.eu': 'zoho_eu',
+    'spacemail.com': 'spacemail',
+    'privateemail.com': 'privateemail',
+    'registrar-servers.com': 'privateemail',
+    'yahoodns.net': 'yahoo',
+}
+
+PROVIDERS['zoho_eu'] = {
+    **PROVIDERS['zoho'],
+    'imap': [('imap.zoho.eu', 993, True)],
+    'smtp': [('smtp.zoho.eu', 465, 'ssl')],
+}
+
 DOMAIN_TO_PROVIDER = {d: key for key, p in PROVIDERS.items() for d in p['domains']}
 
 GENERIC_HELP = {
@@ -123,6 +171,47 @@ GENERIC_HELP = {
 }
 
 
+MX_TIMEOUT = 2.0
+MX_LIFETIME = 3.0
+
+
+def _mx_lookup(domain: str) -> list[str]:
+    """Mail server names of a domain, best first. Empty if dnspython is missing or DNS fails."""
+    try:
+        import dns.resolver
+    except ImportError:
+        return []
+    try:
+        resolver = dns.resolver.Resolver()
+        resolver.timeout = MX_TIMEOUT
+        resolver.lifetime = MX_LIFETIME
+        answers = sorted(resolver.resolve(domain, 'MX'), key=lambda r: r.preference)
+        return [str(r.exchange).rstrip('.').lower() for r in answers[:5]]
+    except Exception:  # noqa: BLE001 - no answer, timeout, bad domain: all mean "unknown"
+        return []
+
+
+def mx_provider(domain: str):
+    """The provider that runs this domain's mail, judged by its MX records, or None."""
+    suffixes = sorted(MX_SUFFIXES, key=len, reverse=True)
+    for host in _cached_mx(domain):
+        for suffix in suffixes:
+            if host == suffix or host.endswith('.' + suffix):
+                return MX_SUFFIXES[suffix]
+    return None
+
+
+def _cached_mx(domain: str) -> list[str]:
+    from django.core.cache import cache
+
+    key = f'crm-mx:{domain}'
+    hosts = cache.get(key)
+    if hosts is None:
+        hosts = _mx_lookup(domain)
+        cache.set(key, hosts, 3600 if hosts else 300)
+    return hosts
+
+
 def domain_of(address: str) -> str:
     return (address or '').rsplit('@', 1)[-1].strip().lower()
 
@@ -132,8 +221,13 @@ def provider_for(address: str):
     return (key, PROVIDERS[key]) if key else (None, None)
 
 
-def help_for(address: str) -> dict:
-    key, provider = provider_for(address)
+def help_for(address: str, key: str | None = None, lookup_mx: bool = False) -> dict:
+    """The help text for an address. `key` says which provider was already found."""
+    if key is None:
+        key, _ = provider_for(address)
+    if key is None and lookup_mx:
+        key = mx_provider(domain_of(address))
+    provider = PROVIDERS.get(key)
     if not provider:
         return {'provider': None, **GENERIC_HELP}
     return {'provider': provider['name'], **provider['help']}
@@ -225,7 +319,12 @@ def candidates(address: str) -> dict:
     """Server settings to try, best first. Returns {'provider', 'imap', 'smtp'}."""
     key, provider = provider_for(address)
     if provider:
-        return {'provider': provider['name'], IMAP: list(provider[IMAP]), SMTP: list(provider[SMTP])}
+        return {
+            'provider': provider['name'],
+            'provider_key': key,
+            IMAP: list(provider[IMAP]),
+            SMTP: list(provider[SMTP]),
+        }
     domain = domain_of(address)
     for url in (
         f'https://autoconfig.{domain}/mail/config-v1.1.xml?emailaddress={address}',
@@ -234,5 +333,15 @@ def candidates(address: str) -> dict:
     ):
         parsed = parse_autoconfig(_http_get(url), address)
         if parsed:
-            return {'provider': None, **parsed}
-    return {'provider': None, **_guesses(domain)}
+            return {'provider': None, 'provider_key': None, **parsed}
+    # Whoever runs the domain's mail, when its own name does not say so (Google Workspace, OVH…).
+    hosted = mx_provider(domain)
+    if hosted:
+        provider = PROVIDERS[hosted]
+        return {
+            'provider': provider['name'],
+            'provider_key': hosted,
+            IMAP: list(provider[IMAP]),
+            SMTP: list(provider[SMTP]),
+        }
+    return {'provider': None, 'provider_key': None, **_guesses(domain)}

@@ -14,3 +14,4 @@ xhtml2pdf==0.2.20
 gunicorn==21.2.0
 whitenoise==6.9.0
 psycopg[binary]==3.2.9
+dnspython==2.7.0

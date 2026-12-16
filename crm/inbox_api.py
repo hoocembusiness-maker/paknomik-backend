@@ -353,12 +353,14 @@ def _own_account(request, pk) -> ChannelAccount:
 
 
 class AccountDetectView(APIView):
-    """Which help to show for an address. No network: only what we already know."""
+    """Which help to show for an address: known providers, then one quick, cached DNS lookup."""
 
     permission_classes = [IsAuthenticated, IsManager]
 
     def get(self, request):
-        return Response(email_providers.help_for(request.query_params.get('address', '')))
+        return Response(
+            email_providers.help_for(request.query_params.get('address', ''), lookup_mx=True)
+        )
 
 
 class AccountDetailView(APIView):
