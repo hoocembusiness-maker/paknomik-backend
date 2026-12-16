@@ -9,7 +9,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from crm import email_channel, inbox
+from crm import email_channel, email_providers, inbox
 from crm.access import IsManager, IsMember
 from crm.models import ChannelAccount, ChannelAttachment, Conversation, Notification, Role
 from user import rbac
@@ -273,7 +273,7 @@ class ChannelListView(APIView):
                 'channel': 'email',
                 'label': f'E-mail : {a.address}',
                 'status': a.status,
-                'detail': a.last_error or 'Boîte reliée en lecture (IMAP) et en envoi (SMTP).',
+                'detail': a.last_error or 'Vos messages sont lus et vos réponses envoyées depuis cette adresse.',
                 'accountId': a.pk,
                 'lastSyncAt': a.last_sync_at,
             }
@@ -350,6 +350,15 @@ def _own_account(request, pk) -> ChannelAccount:
     if account is None:
         raise NotFound()
     return account
+
+
+class AccountDetectView(APIView):
+    """Which help to show for an address. No network: only what we already know."""
+
+    permission_classes = [IsAuthenticated, IsManager]
+
+    def get(self, request):
+        return Response(email_providers.help_for(request.query_params.get('address', '')))
 
 
 class AccountDetailView(APIView):

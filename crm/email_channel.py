@@ -24,7 +24,8 @@ from django.utils import timezone
 from django.utils.html import strip_tags
 from rest_framework.exceptions import ValidationError
 
-from crm import inbox
+from crm import email_providers, inbox
+from crm.email_hosts import check_host
 from crm.models import ChannelAccount, ChannelAttachment, ChannelMessage, Conversation, Notification
 from user.digital_crypto import (
     TokenEncryptionUnavailable,
@@ -59,24 +60,6 @@ INLINE_IMAGES = {'image/png', 'image/jpeg', 'image/gif', 'image/webp'}
 
 
 # ── Safety ──────────────────────────────────────────────────────────────────
-
-
-def check_host(host: str) -> str:
-    """Refuse addresses that point inside our own network (server-side request forgery)."""
-    host = (host or '').strip().lower()
-    if not host or len(host) > 255 or not re.fullmatch(r'[a-z0-9.-]+', host):
-        raise ValidationError({'error': 'Adresse de serveur invalide.'})
-    if getattr(settings, 'CRM_EMAIL_ALLOW_PRIVATE_HOSTS', False):
-        return host
-    try:
-        infos = socket.getaddrinfo(host, None)
-    except OSError:
-        raise ValidationError({'error': f'Le serveur « {host} » est introuvable.'})
-    for info in infos:
-        address = ipaddress.ip_address(info[4][0])
-        if not address.is_global:
-            raise ValidationError({'error': 'Cette adresse de serveur n’est pas autorisée.'})
-    return host
 
 
 def clean_header(value: str, limit: int = 250) -> str:
@@ -164,23 +147,44 @@ def smtp_send(account, password, message) -> None:
             pass
 
 
+BAD_CREDENTIALS = 'Adresse ou mot de passe refusé. Vérifiez le mot de passe d’application.'
+NOT_FOUND = (
+    'Nous n’avons pas réussi à trouver les serveurs de votre messagerie. '
+    'Ouvrez les « Réglages avancés » et saisissez les informations données par votre hébergeur de messagerie.'
+)
+
+
+def is_auth_failure(exc) -> bool:
+    """The server answered and said no to this address or password (not a network problem)."""
+    if isinstance(exc, smtplib.SMTPAuthenticationError):
+        return True
+    if isinstance(exc, imaplib.IMAP4.error):
+        text = str(exc).lower()
+        return any(
+            word in text
+            for word in ('auth', 'login', 'credential', 'password', 'invalid', 'denied', 'failed')
+        )
+    return False
+
+
 def friendly_error(exc) -> str:
     """A short, safe reason. Never the password, never a raw server banner."""
-    if isinstance(exc, (imaplib.IMAP4.error, smtplib.SMTPAuthenticationError)):
-        text = str(exc).lower()
-        if 'auth' in text or 'login' in text or 'credential' in text or 'password' in text:
-            return 'Identifiants refusés par le serveur (vérifiez le mot de passe d’application).'
-        return 'Le serveur a refusé la demande.'
+    if is_auth_failure(exc):
+        return BAD_CREDENTIALS
+    if isinstance(exc, (imaplib.IMAP4.error, smtplib.SMTPException)) and not isinstance(
+        exc, (smtplib.SMTPServerDisconnected, smtplib.SMTPConnectError)
+    ):
+        return 'La messagerie a refusé la demande.'
     if isinstance(exc, (socket.timeout, TimeoutError)):
-        return 'Le serveur ne répond pas.'
+        return 'La messagerie ne répond pas.'
     if isinstance(exc, ssl.SSLError):
         return 'Connexion sécurisée impossible (certificat ou port incorrect).'
     if isinstance(exc, (OSError, smtplib.SMTPException)):
-        return 'Connexion au serveur impossible.'
+        return 'Connexion à la messagerie impossible.'
     if isinstance(exc, TokenEncryptionUnavailable):
         return 'Le chiffrement des mots de passe n’est pas configuré.'
     if isinstance(exc, ValidationError):
-        return 'Adresse de serveur refusée.'
+        return 'Cette adresse de serveur n’est pas autorisée.'
     return 'Erreur inattendue.'
 
 
@@ -197,8 +201,66 @@ def _port(value, default):
     return port
 
 
+def _fail(message, code, address=''):
+    detail = {'error': message, 'code': code}
+    if address:
+        detail['help'] = email_providers.help_for(address)
+    return ValidationError(detail)
+
+
+def _find_servers(account, password, found, manual):
+    """Try each candidate until both the reading and the sending server accept the login.
+
+    A server that answers "wrong password" stops the search: trying more hosts would only
+    repeat a login the user got wrong.
+    """
+    unreachable = 0
+    for host, port, use_ssl in found[email_providers.IMAP]:
+        account.imap_host, account.imap_port, account.imap_ssl = host, port, use_ssl
+        try:
+            conn = _imap_connect(account, password)
+        except Exception as exc:  # noqa: BLE001 - classified below
+            if isinstance(exc, ValidationError):
+                if manual:
+                    raise
+                unreachable += 1
+                continue
+            if is_auth_failure(exc):
+                raise _fail(BAD_CREDENTIALS, 'bad_credentials', account.address)
+            if manual:
+                raise _fail(f'Lecture des messages : {friendly_error(exc)}', 'unreachable')
+            unreachable += 1
+            continue
+        try:
+            conn.logout()
+        except Exception:  # noqa: BLE001
+            pass
+        break
+    else:
+        raise _fail(NOT_FOUND, 'needs_advanced')
+    for host, port, security in found[email_providers.SMTP]:
+        account.smtp_host, account.smtp_port, account.smtp_security = host, port, security
+        try:
+            _smtp_check(account, password)
+            return
+        except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, ValidationError):
+                if manual:
+                    raise
+                continue
+            if is_auth_failure(exc):
+                raise _fail(BAD_CREDENTIALS, 'bad_credentials', account.address)
+            if manual:
+                raise _fail(f'Envoi des réponses : {friendly_error(exc)}', 'unreachable')
+    raise _fail(NOT_FOUND, 'needs_advanced')
+
+
 def connect_account(supplier, data, owner=None) -> ChannelAccount:
-    """Create or reconnect a mailbox. It is saved as connected only if both servers accept it."""
+    """Create or reconnect a mailbox. It is saved as connected only if both servers accept it.
+
+    Only the address and password are needed: the servers are found from the address. The
+    advanced settings are used when given, and only then.
+    """
     if not encryption_configured():
         raise ValidationError(
             {'error': 'Le chiffrement des mots de passe n’est pas configuré sur le serveur.'}
@@ -209,35 +271,56 @@ def connect_account(supplier, data, owner=None) -> ChannelAccount:
         raise ValidationError({'error': 'Adresse e-mail invalide.'})
     if not password:
         raise ValidationError({'error': 'Le mot de passe d’application est obligatoire.'})
-    security = data.get('smtpSecurity') or ChannelAccount.Security.SSL
-    if security not in ChannelAccount.Security.values:
-        raise ValidationError({'error': 'Sécurité SMTP inconnue.'})
     account = ChannelAccount.objects.filter(supplier=supplier, address=address).first()
     if account is None:
         account = ChannelAccount(supplier=supplier, address=address)
     account.label = clean_header(data.get('label'), 80)
     account.username = clean_header(data.get('username'), 254) or address
-    account.imap_host = check_host(data.get('imapHost'))
-    account.imap_port = _port(data.get('imapPort'), 993)
-    account.imap_ssl = data.get('imapSsl', True) is not False
-    account.smtp_host = check_host(data.get('smtpHost'))
-    account.smtp_port = _port(data.get('smtpPort'), 465 if security == 'ssl' else 587)
-    account.smtp_security = security
     account.signature = (data.get('signature') or '')[:1000]
     account.owner = owner
-    # Prove it works before saving anything as connected.
+
+    manual = bool(data.get('imapHost') or data.get('smtpHost'))
+    if manual:
+        security = data.get('smtpSecurity') or ChannelAccount.Security.SSL
+        if security not in ChannelAccount.Security.values:
+            raise ValidationError({'error': 'Sécurité d’envoi inconnue.'})
+        if not (data.get('imapHost') and data.get('smtpHost')):
+            raise ValidationError({'error': 'Indiquez les deux serveurs, ou aucun.'})
+        found = {
+            email_providers.IMAP: [
+                (
+                    check_host(data.get('imapHost')),
+                    _port(data.get('imapPort'), 993),
+                    data.get('imapSsl', True) is not False,
+                )
+            ],
+            email_providers.SMTP: [
+                (
+                    check_host(data.get('smtpHost')),
+                    _port(data.get('smtpPort'), 465 if security == 'ssl' else 587),
+                    security,
+                )
+            ],
+        }
+    else:
+        found = email_providers.candidates(address)
+        # Detected hosts are checked like typed ones: nothing inside our network.
+        for kind in (email_providers.IMAP, email_providers.SMTP):
+            safe = []
+            for entry in found[kind]:
+                try:
+                    check_host(entry[0])
+                except ValidationError:
+                    continue
+                safe.append(entry)
+            found[kind] = safe
     try:
-        conn = _imap_connect(account, password)
-        try:
-            conn.logout()
-        except Exception:  # noqa: BLE001
-            pass
-        _smtp_check(account, password)
+        _find_servers(account, password, found, manual)
+    except ValidationError:
+        raise
     except Exception as exc:  # noqa: BLE001 - reported to the manager, in plain words
-        if isinstance(exc, ValidationError):
-            raise
         logger.info('E-mail connection refused for supplier %s: %s', supplier.pk, type(exc).__name__)
-        raise ValidationError({'error': friendly_error(exc)})
+        raise _fail(friendly_error(exc), 'unreachable')
     account.password_enc = encrypt_token(password)
     account.status = ChannelAccount.Status.CONNECTED
     account.last_error = ''

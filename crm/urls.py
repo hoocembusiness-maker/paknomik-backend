@@ -22,6 +22,7 @@ urlpatterns = [
     path('inbox/<int:pk>/assign/', inbox_api.InboxAssignView.as_view(), name='crm_inbox_assign'),
     path('inbox/<int:pk>/notes/', inbox_api.InboxNoteView.as_view(), name='crm_inbox_notes'),
     path('inbox/accounts/', inbox_api.AccountListView.as_view(), name='crm_inbox_accounts'),
+    path('inbox/accounts/detect/', inbox_api.AccountDetectView.as_view(), name='crm_inbox_account_detect'),
     path('inbox/accounts/<int:pk>/', inbox_api.AccountDetailView.as_view(), name='crm_inbox_account'),
     path(
         'inbox/accounts/<int:pk>/sync/',

@@ -8,7 +8,7 @@ from cryptography.fernet import Fernet
 from django.test import TestCase, override_settings
 from django.urls import reverse
 
-from crm import email_channel
+from crm import email_channel, email_providers
 from crm.models import (
     ChannelAccount,
     ChannelAttachment,
@@ -117,7 +117,8 @@ class ConnectTests(EmailBase):
             response = client_for(self.boss).post(reverse('crm_inbox_accounts'), CONNECT, format='json')
         self.assertEqual(response.status_code, 400)
         self.assertNotIn('app-password-123', str(response.data))
-        self.assertIn('Identifiants refusés', response.data['error'])
+        self.assertIn('Adresse ou mot de passe refusé', response.data['error'])
+        self.assertEqual(response.data['code'], 'bad_credentials')
         self.assertFalse(ChannelAccount.objects.exists())
 
     def test_without_the_server_key_nothing_is_stored(self):
@@ -163,6 +164,143 @@ class ConnectTests(EmailBase):
         self.assertEqual(rows[0]['status'], 'error')
         rep_rows = [r for r in client_for(self.rep).get(reverse('crm_inbox_channels')).data['results'] if r['channel'] == 'email']
         self.assertEqual(rep_rows[0]['status'], 'not_connected')
+
+
+AUTOCONFIG = """<clientConfig><emailProvider id="x">
+<incomingServer type="imap"><hostname>imap.%EMAILDOMAIN%</hostname><port>993</port><socketType>SSL</socketType></incomingServer>
+<outgoingServer type="smtp"><hostname>smtp.%EMAILDOMAIN%</hostname><port>587</port><socketType>STARTTLS</socketType></outgoingServer>
+</emailProvider></clientConfig>"""
+
+
+class SimpleConnectTests(EmailBase):
+    """Only the address and the password: the servers are found."""
+
+    def attempt(self, address, imap=None, smtp=None, **extra):
+        imap = imap or mock.MagicMock()
+        with mock.patch.object(email_channel, '_imap_connect', imap) as i, mock.patch.object(
+            email_channel, '_smtp_check', smtp or mock.MagicMock()
+        ) as s:
+            response = client_for(self.boss).post(
+                reverse('crm_inbox_accounts'), {'address': address, 'password': 'pw-1234', **extra}, format='json'
+            )
+        return response, i, s
+
+    def test_a_known_provider_needs_nothing_else(self):
+        response, imap, smtp = self.attempt('moi@gmail.com')
+        self.assertEqual(response.status_code, 201)
+        acct = ChannelAccount.objects.get()
+        self.assertEqual((acct.imap_host, acct.imap_port, acct.imap_ssl), ('imap.gmail.com', 993, True))
+        self.assertEqual((acct.smtp_host, acct.smtp_port, acct.smtp_security), ('smtp.gmail.com', 465, 'ssl'))
+        self.assertEqual(email_channel.password_of(acct), 'pw-1234')
+
+    def test_outlook_uses_starttls_for_sending(self):
+        self.attempt('moi@hotmail.fr')
+        acct = ChannelAccount.objects.get()
+        self.assertEqual((acct.smtp_host, acct.smtp_port, acct.smtp_security), ('smtp.office365.com', 587, 'starttls'))
+
+    def test_the_domain_publishes_its_own_settings(self):
+        with mock.patch.object(email_providers, '_http_get', side_effect=[None, AUTOCONFIG]):
+            response, _, _ = self.attempt('ventes@entreprise.dz')
+        self.assertEqual(response.status_code, 201)
+        acct = ChannelAccount.objects.get()
+        self.assertEqual((acct.imap_host, acct.smtp_host, acct.smtp_port), ('imap.entreprise.dz', 'smtp.entreprise.dz', 587))
+
+    def test_likely_host_names_are_tried_when_nothing_is_published(self):
+        imap = mock.MagicMock(side_effect=[OSError('down'), mock.MagicMock()])
+        with mock.patch.object(email_providers, '_http_get', return_value=None), mock.patch.object(
+            email_providers, '_resolves', side_effect=lambda h: h in ('imap.petite.dz', 'mail.petite.dz')
+        ):
+            response, imap_mock, smtp = self.attempt('a@petite.dz', imap=imap)
+        self.assertEqual(response.status_code, 201)
+        acct = ChannelAccount.objects.get()
+        self.assertEqual(acct.imap_host, 'mail.petite.dz')
+
+    def test_a_wrong_password_stops_at_the_first_server_and_offers_help(self):
+        imap = mock.MagicMock(side_effect=imaplib.IMAP4.error('AUTHENTICATIONFAILED'))
+        response, imap_mock, _ = self.attempt('moi@gmail.com', imap=imap)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data['code'], 'bad_credentials')
+        self.assertIn('Adresse ou mot de passe refusé', response.data['error'])
+        self.assertIn('apppasswords', response.data['help']['url'])
+        self.assertEqual(imap_mock.call_count, 1)
+        self.assertFalse(ChannelAccount.objects.exists())
+
+    def test_a_wrong_sending_password_is_reported_the_same_way(self):
+        import smtplib
+
+        smtp = mock.MagicMock(side_effect=smtplib.SMTPAuthenticationError(535, b'no'))
+        response, _, _ = self.attempt('moi@gmail.com', smtp=smtp)
+        self.assertEqual(response.data['code'], 'bad_credentials')
+        self.assertFalse(ChannelAccount.objects.exists())
+
+    def test_when_nothing_is_found_the_advanced_settings_are_asked_for(self):
+        with mock.patch.object(email_providers, '_http_get', return_value=None), mock.patch.object(
+            email_providers, '_resolves', return_value=False
+        ):
+            response, imap, _ = self.attempt('a@introuvable.dz')
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data['code'], 'needs_advanced')
+        self.assertIn('Réglages avancés', response.data['error'])
+        self.assertNotIn('IMAP', response.data['error'] + str(response.data.get('help')))
+        imap.assert_not_called()
+
+    def test_every_host_failing_to_answer_also_asks_for_the_advanced_settings(self):
+        imap = mock.MagicMock(side_effect=OSError('down'))
+        with mock.patch.object(email_providers, '_http_get', return_value=None), mock.patch.object(
+            email_providers, '_resolves', return_value=True
+        ):
+            response, _, _ = self.attempt('a@muette.dz', imap=imap)
+        self.assertEqual(response.data['code'], 'needs_advanced')
+
+    @override_settings(CRM_EMAIL_ALLOW_PRIVATE_HOSTS=False)
+    def test_a_domain_cannot_send_us_to_a_server_inside_our_network(self):
+        evil = AUTOCONFIG.replace('imap.%EMAILDOMAIN%', '127.0.0.1').replace('smtp.%EMAILDOMAIN%', '10.0.0.8')
+        with mock.patch.object(email_providers, '_http_get', return_value=evil), mock.patch.object(
+            email_providers, '_resolves', return_value=False
+        ):
+            response, imap, smtp = self.attempt('a@piege.dz')
+        self.assertEqual(response.data['code'], 'needs_advanced')
+        imap.assert_not_called()
+        smtp.assert_not_called()
+
+    @override_settings(CRM_EMAIL_ALLOW_PRIVATE_HOSTS=False)
+    def test_the_page_fetcher_refuses_internal_addresses(self):
+        self.assertIsNone(email_providers._http_get('https://localhost/mail/config-v1.1.xml'))
+        self.assertIsNone(email_providers._http_get('https://169.254.169.254/latest'))
+
+    def test_advanced_settings_still_work_and_must_come_in_pairs(self):
+        response, imap, smtp = self.attempt('ventes@boites.test', **{k: CONNECT[k] for k in ('imapHost', 'smtpHost')})
+        self.assertEqual(response.status_code, 201)
+        ChannelAccount.objects.all().delete()
+        response, *_ = self.attempt('ventes@boites.test', imapHost='imap.boites.test')
+        self.assertEqual(response.status_code, 400)
+
+    def test_advanced_failures_say_which_side_failed_without_jargon(self):
+        imap = mock.MagicMock(side_effect=OSError('down'))
+        response, *_ = self.attempt('ventes@boites.test', imap=imap, **{k: CONNECT[k] for k in ('imapHost', 'smtpHost')})
+        self.assertIn('Lecture des messages', response.data['error'])
+        self.assertNotIn('IMAP', response.data['error'])
+
+    def test_the_help_depends_on_the_address(self):
+        client = client_for(self.boss)
+        url = reverse('crm_inbox_account_detect')
+        gmail = client.get(url, {'address': 'x@gmail.com'}).data
+        self.assertEqual(gmail['provider'], 'Gmail')
+        self.assertTrue(gmail['url'].startswith('https://myaccount.google.com'))
+        self.assertGreaterEqual(len(gmail['steps']), 3)
+        other = client.get(url, {'address': 'x@inconnu.dz'}).data
+        self.assertIsNone(other['provider'])
+        self.assertTrue(other['steps'])
+        self.assertEqual(client_for(self.rep).get(url, {'address': 'x@gmail.com'}).status_code, 403)
+
+    def test_the_autoconfig_reader_ignores_unsafe_or_incomplete_files(self):
+        parse = email_providers.parse_autoconfig
+        self.assertIsNone(parse('', 'a@x.dz'))
+        self.assertIsNone(parse(AUTOCONFIG.replace('SSL', 'plain'), 'a@x.dz'))
+        self.assertIsNone(parse('<!DOCTYPE x [<!ENTITY a "b">]><x/>', 'a@x.dz'))
+        ok = parse(AUTOCONFIG, 'a@x.dz')
+        self.assertEqual(ok['imap'], [('imap.x.dz', 993, True)])
+        self.assertEqual(ok['smtp'], [('smtp.x.dz', 587, 'starttls')])
 
 
 class ThreadingTests(EmailBase):

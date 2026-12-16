@@ -175,8 +175,12 @@ Construit, testé avec de faux serveurs, **jamais essayé avec une vraie boîte*
 
 | Élément | État |
 |---|---|
-| `ChannelAccount` : boîte IMAP/SMTP d'un fournisseur, mot de passe d'application chiffré (Fernet, clé `TOKEN_ENCRYPTION_KEY`), jamais renvoyé par une route | Fait |
+| `ChannelAccount` : boîte e-mail d'un fournisseur (lecture IMAP, envoi SMTP), mot de passe d'application chiffré (Fernet, clé `TOKEN_ENCRYPTION_KEY`), jamais renvoyé par une route | Fait |
 | Connexion : les deux serveurs doivent accepter les identifiants, sinon rien n'est enregistré ; message d'erreur sans mot de passe | Fait |
+| **Connexion simplifiée** : le fournisseur ne saisit que l'adresse et le mot de passe. Serveurs trouvés par : table de fournisseurs connus (Gmail, Outlook/Hotmail, Yahoo, Zoho, iCloud, SpaceMail) → fichier de configuration publié par le domaine (`autoconfig.<domaine>`, `/.well-known/autoconfig`) → base Thunderbird (`autoconfig.thunderbird.net`, seul le nom de domaine lui est envoyé) → noms probables (`imap.`, `smtp.`, `mail.` + domaine). Chaque serveur passe par le contrôle des adresses internes ; un « mot de passe refusé » arrête la recherche (pas d'essais répétés) | Fait, testé avec de faux serveurs |
+| Réglages avancés (serveurs, ports, sécurité, identifiant) : repliés, utilisés seulement si la détection échoue (message : « Ouvrez les Réglages avancés… ») ou s'ils sont remplis | Fait |
+| Aide en français pour obtenir le mot de passe d'application selon l'adresse saisie, avec lien direct (Gmail, Outlook, Yahoo, Zoho, iCloud ; texte générique sinon). Route `inbox/accounts/detect/`, sans accès réseau | Fait |
+| Vocabulaire : « Lire vos messages », « Envoyer vos réponses », « Adresse ou mot de passe refusé » ; plus de IMAP/SMTP dans l'interface | Fait |
 | Refus des serveurs internes (localhost, réseaux privés, métadonnées cloud) contre les requêtes vers notre propre réseau | Fait (contrôle à la connexion et à chaque utilisation) |
 | Lecture : commande `crm_email_sync` (boîte de réception, lecture seule `BODY.PEEK`, 30 jours à la première lecture, 50 messages par passage, reprise après changement d'UIDVALIDITY) | Fait, **non planifiée** |
 | Fils : `In-Reply-To` / `References`, à défaut même personne + même objet normalisé sous 30 jours ; jamais l'objet seul | Fait |
@@ -198,6 +202,24 @@ Routes : `inbox/accounts/` (GET, POST), `inbox/accounts/<id>/` (PATCH, DELETE), 
   serveur interne avec message clair). Le contenu d'un fichier téléchargé n'a pas été ouvert.
 - Le travail d'une autre session dans `SupplierInbox.tsx`, `inbox.css` et `UserNotificationsMenu.tsx` n'est pas publié :
   publier le lot B oblige à publier ce travail avec lui (le lot B est dans les mêmes fichiers).
+
+**Limites de la connexion simplifiée**
+- Les domaines personnalisés hébergés chez Google, Microsoft ou OVH ne sont reconnus que si le domaine publie son
+  autoconfig, ou s'il figure dans la base Thunderbird. La détection par enregistrement MX (qui les reconnaîtrait
+  tous) demande la bibliothèque `dnspython` : **non ajoutée** (installation refusée dans cette session, à
+  décider). Sinon : Réglages avancés.
+- Les adresses d'aide (pages de mots de passe d'application) et les serveurs de la table sont ceux connus au moment
+  de l'écriture : à vérifier une fois avec chaque fournisseur. Outlook/Microsoft 365 professionnel désactive
+  souvent ce type de connexion (décision de l'administrateur) : **à confirmer**. Gmail et Yahoo exigent un mot de
+  passe d'application (validation en deux étapes).
+- **OAuth plus tard (« Se connecter avec Google / Microsoft »)** : faisable et plus simple pour le fournisseur (aucun
+  mot de passe). Il faut : une application déclarée chez Google (Cloud Console) et chez Microsoft (Entra ID) ;
+  pour Gmail, l'accès aux messages est une autorisation « restreinte » qui demande la validation de l'application
+  par Google, une page de confidentialité, et en général un audit de sécurité externe payant **(à confirmer)** ;
+  pour Microsoft, une inscription d'application et, pour les comptes professionnels, le consentement de
+  l'administrateur de l'entreprise. Côté code : flux d'autorisation, stockage chiffré des jetons de
+  rafraîchissement (déjà possible avec `TOKEN_ENCRYPTION_KEY`), IMAP/SMTP avec jeton (XOAUTH2) ou API Gmail /
+  Microsoft Graph. À planifier seulement après un essai réel du lot B.
 
 **Pas encore fait (lot B)**
 - Envoi de pièces jointes dans une réponse.
