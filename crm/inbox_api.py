@@ -246,6 +246,24 @@ class NotificationListView(APIView):
         return Response({'ok': True})
 
 
+class NotifyPrefsView(APIView):
+    """Each person's own choice: be warned of inbox alerts by e-mail."""
+
+    permission_classes = [IsAuthenticated, IsMember]
+
+    def get(self, request):
+        return Response({'email': request.crm_member.notify_email})
+
+    def patch(self, request):
+        value = request.data.get('email')
+        if not isinstance(value, bool):
+            return Response({'error': 'Valeur invalide.'}, status=status.HTTP_400_BAD_REQUEST)
+        member = request.crm_member
+        member.notify_email = value
+        member.save(update_fields=['notify_email', 'updated_at'])
+        return Response({'email': member.notify_email})
+
+
 class ChannelListView(APIView):
     """The state of every channel, as it really is. Nothing here is simulated."""
 

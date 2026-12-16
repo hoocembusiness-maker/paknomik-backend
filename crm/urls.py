@@ -34,6 +34,7 @@ urlpatterns = [
         inbox_api.AttachmentDownloadView.as_view(),
         name='crm_inbox_attachment',
     ),
+    path('inbox/notify-prefs/', inbox_api.NotifyPrefsView.as_view(), name='crm_notify_prefs'),
     path('notifications/', inbox_api.NotificationListView.as_view(), name='crm_notifications'),
     path('invitations/lookup/', api.InvitationLookupView.as_view(), name='crm_invitation_lookup'),
     path('invitations/accept/', api.InvitationAcceptView.as_view(), name='crm_invitation_accept'),

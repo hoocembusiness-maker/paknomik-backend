@@ -39,6 +39,10 @@ class SupplierMember(models.Model):
         blank=True,
         related_name='supplier_members_invited',
     )
+    #: "Warn me by e-mail" for inbox alerts. Off until the person turns it on.
+    notify_email = models.BooleanField(default=False)
+    #: When the last alert e-mail was sent to this person (to group bursts).
+    last_digest_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -255,6 +259,8 @@ class Notification(models.Model):
     )
     text = models.CharField(max_length=255)
     read_at = models.DateTimeField(null=True, blank=True)
+    #: Set once the alert has gone out by e-mail (never sent twice).
+    emailed_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

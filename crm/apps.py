@@ -7,6 +7,7 @@ class CrmConfig(AppConfig):
     verbose_name = 'CRM (espace fournisseur)'
 
     def ready(self):
-        from crm import signals
+        from crm import email_alerts, notifications, signals
 
         signals.connect()
+        notifications.register(email_alerts.adapter)
